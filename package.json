@@ -1,0 +1,15 @@
+{
+  "name": "orion-root",
+  "private": true,
+  "scripts": {
+    "build": "npm run --prefix apps/web build",
+    "web:dev": "npm run --prefix apps/web dev",
+    "web:build": "npm run --prefix apps/web build",
+    "desktop:dev": "npm run --prefix apps/desktop dev",
+    "desktop:build": "npm run --prefix apps/desktop build"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.18",
+    "@neon/env": "^2.1.21"
+  }
+}
