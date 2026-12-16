@@ -1,0 +1,1449 @@
+"""Authenticated REST API endpoints for ORION Persistent Engineering Memory (Geniffy)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from orion_api.auth.dependencies import get_current_user, get_user_workspace_ids
+from orion_api.config import get_settings
+from orion_api.db.models import (
+    MemoryConfiguration,
+    MemoryOperationAudit,
+    MemorySyncEvent,
+    Repository,
+    User,
+)
+from orion_api.db.session import get_db
+from orion_api.services.memory_store import (
+    authorize_scope,
+    delete_scope_space,
+    enqueue_memory_sync_event,
+    enqueue_session_handoff_event,
+    ensure_memory_config,
+    get_memory_service,
+    process_pending_memory_sync_events,
+    record_memory_audit,
+    retrieve_authorized_context,
+    summarize_sync_counts,
+)
+from orion_memory import (
+    MemoryApprovalPolicy,
+    MemoryEventType,
+    MemoryScope,
+    OrionMemoryError,
+    StructuredHandoffPayload,
+    VerificationStatus,
+)
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+router = APIRouter(prefix="/api/v1/memory", tags=["memory"])
+
+
+class ScopeConfigOut(BaseModel):
+    scope: Literal["user", "workspace", "repository"]
+    owner_id: str
+    space_id: str
+    enabled: bool
+    auto_retrieve: bool
+    auto_save: bool
+    approval_policy: str
+    retention_days: int | None
+    last_retrieval_at: datetime | None = None
+    last_synced_at: datetime | None = None
+    deletion_pending: bool = False
+    deletion_error: str | None = None
+
+
+class MemoryStatusResponse(BaseModel):
+    backend_enabled: bool
+    configured: bool
+    environment: str
+    connected: bool
+    circuit_open: bool
+    connection_status: str
+    detail: str | None = None
+    last_retrieval_at: datetime | None = None
+    last_synced_at: datetime | None = None
+    sync_counts: dict[str, int]
+    scopes: dict[str, ScopeConfigOut | None]
+
+
+class ScopeConfigPatch(BaseModel):
+    scope: Literal["user", "workspace", "repository"]
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    enabled: bool | None = None
+    auto_retrieve: bool | None = None
+    auto_save: bool | None = None
+    approval_policy: Literal["auto_verified_only", "auto_all_sanitized", "manual_approval"] | None = None
+    retention_days: int | None = Field(default=None, ge=7, le=3650)
+
+
+class CorrectMemoryRequest(BaseModel):
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    text: str = Field(..., min_length=8, max_length=4000)
+
+
+class RetrySyncRequest(BaseModel):
+    event_ids: list[str] | None = None
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    dispatch_now: bool = True
+    wait_for_indexing: bool = False
+
+
+class AskMemoryRequest(BaseModel):
+    scope: Literal["user", "workspace", "repository"] = "repository"
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    question: str = Field(..., min_length=4, max_length=1000)
+
+
+class HandoffCreateRequest(BaseModel):
+    repo_id: str = Field(..., min_length=1)
+    workspace_id: str | None = None
+    session_id: str | None = None
+    branch: str = Field(default="main", max_length=120)
+    commit_sha: str | None = Field(default=None, max_length=64)
+    done: str = Field(..., min_length=8, max_length=2000)
+    next_steps: str = Field(..., min_length=4, max_length=2000)
+    broken: str = Field(default="None reported.", max_length=1500)
+    failed_approaches: str = Field(default="None recorded.", max_length=1500)
+    verified_knowledge: str = Field(..., min_length=8, max_length=2000)
+    files_changed: list[str] = Field(default_factory=list, max_length=20)
+    evidence: str = Field(default="No test output recorded.", max_length=1500)
+    verified: bool | None = None
+    dispatch_now: bool = True
+    wait_for_indexing: bool = False
+
+
+class CrossAgentDemoRequest(BaseModel):
+    repo_id: str = Field(..., min_length=1)
+    workspace_id: str | None = None
+    issue_title: str = Field(default="Fix connection pool timeout under async load", min_length=6, max_length=160)
+    wait_for_indexing: bool = True
+
+
+class ExportMemoryRequest(BaseModel):
+    scope: Literal["user", "workspace", "repository"] = "user"
+    workspace_id: str | None = None
+    repo_id: str | None = None
+
+
+class DeleteScopeRequest(BaseModel):
+    confirmation: str = Field(..., min_length=4, max_length=100)
+    workspace_id: str | None = None
+    repo_id: str | None = None
+
+
+class SkillOutcomeRequest(BaseModel):
+    scope: Literal["user", "workspace", "repository"] = "repository"
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    helped: bool = True
+
+
+class SkillMutationRequest(BaseModel):
+    scope: Literal["user", "workspace", "repository"] = "repository"
+    workspace_id: str | None = None
+    repo_id: str | None = None
+
+
+class IntentionUpdateRequest(BaseModel):
+    scope: Literal["user", "workspace", "repository"] = "repository"
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    status: Literal["done", "open", "dismissed"] = "done"
+
+
+def _serialize_cfg(cfg: MemoryConfiguration) -> ScopeConfigOut:
+    return ScopeConfigOut(
+        scope=cfg.scope,  # type: ignore[arg-type]
+        owner_id=cfg.owner_id,
+        space_id=cfg.space_id,
+        enabled=cfg.enabled,
+        auto_retrieve=cfg.auto_retrieve,
+        auto_save=cfg.auto_save,
+        approval_policy=cfg.approval_policy,
+        retention_days=cfg.retention_days,
+        last_retrieval_at=cfg.last_retrieval_at,
+        last_synced_at=cfg.last_synced_at,
+        deletion_pending=cfg.deletion_pending,
+        deletion_error=cfg.deletion_error,
+    )
+
+
+def _translate_auth_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    if isinstance(exc, LookupError):
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, ValueError):
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+async def _load_authorized_configs(
+    db: AsyncSession,
+    *,
+    user: User,
+    workspace_id: str | None,
+    repo_id: str | None,
+) -> tuple[dict[str, ScopeConfigOut | None], str | None, str | None]:
+    scopes: dict[str, ScopeConfigOut | None] = {"user": None, "workspace": None, "repository": None}
+
+    ucfg = await ensure_memory_config(db, scope=MemoryScope.USER, owner_id=user.id)
+    scopes["user"] = _serialize_cfg(ucfg)
+
+    resolved_ws_id = workspace_id
+    if not resolved_ws_id:
+        ws_ids = sorted(await get_user_workspace_ids(user.id, db))
+        resolved_ws_id = ws_ids[0] if ws_ids else None
+
+    if resolved_ws_id:
+        try:
+            ws_owner, _, _, _ = await authorize_scope(
+                db, user=user, scope=MemoryScope.WORKSPACE, workspace_id=resolved_ws_id
+            )
+            wcfg = await ensure_memory_config(
+                db, scope=MemoryScope.WORKSPACE, owner_id=ws_owner, workspace_id=ws_owner
+            )
+            scopes["workspace"] = _serialize_cfg(wcfg)
+        except Exception:
+            resolved_ws_id = None
+
+    resolved_repo_id = repo_id
+    if resolved_repo_id:
+        try:
+            r_owner, r_ws, _, _ = await authorize_scope(
+                db,
+                user=user,
+                scope=MemoryScope.REPOSITORY,
+                workspace_id=resolved_ws_id,
+                repo_id=resolved_repo_id,
+            )
+            rcfg = await ensure_memory_config(
+                db, scope=MemoryScope.REPOSITORY, owner_id=r_owner, workspace_id=r_ws, repo_id=r_owner
+            )
+            scopes["repository"] = _serialize_cfg(rcfg)
+        except Exception:
+            resolved_repo_id = None
+
+    return scopes, resolved_ws_id, resolved_repo_id
+
+
+@router.get("/status", response_model=MemoryStatusResponse)
+async def get_memory_status(
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> MemoryStatusResponse:
+    """Returns Geniffy connection health, scope settings, and synchronization metrics."""
+    settings = get_settings()
+    svc = get_memory_service(settings)
+    health = await svc.health()
+
+    scopes, resolved_ws_id, resolved_repo_id = await _load_authorized_configs(
+        db, user=current_user, workspace_id=workspace_id, repo_id=repo_id
+    )
+    sync_counts = await summarize_sync_counts(
+        db,
+        user_id=current_user.id,
+        workspace_id=resolved_ws_id,
+        repo_id=resolved_repo_id,
+    )
+
+    retrieval_times = [c.last_retrieval_at for c in scopes.values() if c and c.last_retrieval_at]
+    sync_times = [c.last_synced_at for c in scopes.values() if c and c.last_synced_at]
+
+    return MemoryStatusResponse(
+        backend_enabled=health.enabled,
+        configured=health.configured,
+        environment=health.environment,
+        connected=health.connected,
+        circuit_open=health.circuit_open,
+        connection_status=health.status,
+        detail=health.detail,
+        last_retrieval_at=max(retrieval_times) if retrieval_times else None,
+        last_synced_at=max(sync_times) if sync_times else None,
+        sync_counts=sync_counts,
+        scopes=scopes,
+    )
+
+
+@router.get("/settings")
+async def get_memory_settings(
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Returns authorized per-scope Geniffy memory configurations."""
+    settings = get_settings()
+    scopes, resolved_ws_id, resolved_repo_id = await _load_authorized_configs(
+        db, user=current_user, workspace_id=workspace_id, repo_id=repo_id
+    )
+    return {
+        "backend_enabled": settings.geniffy_enabled,
+        "configured": settings.geniffy_is_configured(),
+        "environment": settings.geniffy_environment,
+        "workspace_id": resolved_ws_id,
+        "repo_id": resolved_repo_id,
+        "scopes": {k: (v.model_dump() if v else None) for k, v in scopes.items()},
+    }
+
+
+@router.patch("/settings", response_model=ScopeConfigOut)
+async def update_memory_settings(
+    body: ScopeConfigPatch,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ScopeConfigOut:
+    """Updates persistent ORION memory policy for User, Workspace (admin), or Repository (admin)."""
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    cfg = await ensure_memory_config(
+        db, scope=scope_enum, owner_id=owner_id, workspace_id=ws_id, repo_id=r_id
+    )
+    if body.enabled is not None:
+        cfg.enabled = body.enabled
+    if body.auto_retrieve is not None:
+        cfg.auto_retrieve = body.auto_retrieve
+    if body.auto_save is not None:
+        cfg.auto_save = body.auto_save
+    if body.approval_policy is not None:
+        cfg.approval_policy = MemoryApprovalPolicy(body.approval_policy).value
+    if body.retention_days is not None:
+        cfg.retention_days = body.retention_days
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.settings.updated",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Updated settings for scope {scope_enum.value}",
+    )
+    await db.commit()
+    await db.refresh(cfg)
+    return _serialize_cfg(cfg)
+
+
+async def _inspect_scope_route(
+    db: AsyncSession,
+    *,
+    user: User,
+    scope: MemoryScope,
+    workspace_id: str | None,
+    repo_id: str | None,
+    q: str,
+    limit: int,
+    cursor: int,
+) -> dict[str, Any]:
+    try:
+        owner_id, ws_id, r_id, repo_full_name = await authorize_scope(
+            db,
+            user=user,
+            scope=scope,
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    cfg = await ensure_memory_config(
+        db, scope=scope, owner_id=owner_id, workspace_id=ws_id, repo_id=r_id
+    )
+    svc = get_memory_service()
+    if not svc.client.enabled:
+        return {
+            "scope": scope.value,
+            "space_id": cfg.space_id,
+            "query": q,
+            "briefing": "",
+            "memories": [],
+            "total": 0,
+            "next_cursor": None,
+            "highlights": None,
+            "degraded": False,
+            "error": "Geniffy memory integration is currently disabled.",
+        }
+
+    try:
+        res = await svc.inspect_scope(
+            scope=scope,
+            owner_id=owner_id,
+            query=q,
+            limit=limit,
+            cursor=cursor,
+            repo_full_name=repo_full_name,
+        )
+        return {**res.model_dump(), "degraded": False, "error": None}
+    except OrionMemoryError as exc:
+        return {
+            "scope": scope.value,
+            "space_id": cfg.space_id,
+            "query": q,
+            "briefing": "",
+            "memories": [],
+            "total": 0,
+            "next_cursor": None,
+            "highlights": None,
+            "degraded": True,
+            "error": str(exc),
+        }
+
+
+@router.get("/user")
+async def get_user_memories(
+    q: str = Query(default="", max_length=250),
+    limit: int = Query(default=25, ge=1, le=100),
+    cursor: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Inspects or searches authenticated user's isolated memory space."""
+    return await _inspect_scope_route(
+        db,
+        user=current_user,
+        scope=MemoryScope.USER,
+        workspace_id=None,
+        repo_id=None,
+        q=q,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get("/workspace")
+async def get_workspace_memories(
+    workspace_id: str | None = Query(default=None),
+    q: str = Query(default="", max_length=250),
+    limit: int = Query(default=25, ge=1, le=100),
+    cursor: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Inspects or searches authorized workspace shared memory space."""
+    return await _inspect_scope_route(
+        db,
+        user=current_user,
+        scope=MemoryScope.WORKSPACE,
+        workspace_id=workspace_id,
+        repo_id=None,
+        q=q,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get("/repository")
+async def get_repository_memories(
+    repo_id: str = Query(..., min_length=1),
+    workspace_id: str | None = Query(default=None),
+    q: str = Query(default="", max_length=250),
+    limit: int = Query(default=25, ge=1, le=100),
+    cursor: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Inspects or searches authorized repository memory space."""
+    return await _inspect_scope_route(
+        db,
+        user=current_user,
+        scope=MemoryScope.REPOSITORY,
+        workspace_id=workspace_id,
+        repo_id=repo_id,
+        q=q,
+        limit=limit,
+        cursor=cursor,
+    )
+
+
+@router.get("/{scope}/items/{memory_id}")
+async def fetch_memory_item(
+    scope: Literal["user", "workspace", "repository"],
+    memory_id: int,
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Fetches full source evidence and history for one authorized memory item."""
+    scope_enum = MemoryScope(scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    try:
+        detail = await svc.fetch_memory(scope=scope_enum, owner_id=owner_id, memory_id=memory_id)
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.item.fetched",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Inspected memory #{memory_id}",
+    )
+    await db.commit()
+    return detail.model_dump()
+
+
+@router.patch("/{scope}/items/{memory_id}")
+async def correct_memory_item(
+    scope: Literal["user", "workspace", "repository"],
+    memory_id: int,
+    body: CorrectMemoryRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Corrects a specific Geniffy memory item inside an authorized scope."""
+    scope_enum = MemoryScope(scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    try:
+        result = await svc.correct_scope_memory(
+            scope=scope_enum,
+            owner_id=owner_id,
+            memory_id=memory_id,
+            corrected_text=body.text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.item.corrected",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Corrected memory #{memory_id}",
+    )
+    await db.commit()
+    return {"status": "corrected", "memory_id": memory_id, "result": result}
+
+
+@router.delete("/{scope}/items/{memory_id}")
+async def delete_memory_item(
+    scope: Literal["user", "workspace", "repository"],
+    memory_id: int,
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Deletes a single Geniffy memory item inside an authorized scope."""
+    scope_enum = MemoryScope(scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    try:
+        await svc.delete_scope_memory(scope=scope_enum, owner_id=owner_id, memory_id=memory_id)
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.item.deleted",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Deleted memory #{memory_id}",
+    )
+    await db.commit()
+    return {"status": "deleted", "memory_id": memory_id}
+
+
+@router.get("/sync")
+async def list_sync_activity(
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    event_status: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=30, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Lists authorized synchronization events and recent memory audits."""
+    ws_ids = sorted(await get_user_workspace_ids(current_user.id, db))
+    if workspace_id:
+        if workspace_id not in ws_ids:
+            raise HTTPException(status_code=403, detail="Workspace access denied.")
+        allowed_ws = [workspace_id]
+    else:
+        allowed_ws = ws_ids
+
+    if repo_id:
+        repo = await db.get(Repository, repo_id)
+        if repo is None or repo.workspace_id not in ws_ids:
+            raise HTTPException(status_code=403, detail="Repository access denied.")
+
+    scope_filters: list[Any] = [
+        (MemorySyncEvent.scope == MemoryScope.USER.value) & (MemorySyncEvent.owner_id == current_user.id)
+    ]
+    if allowed_ws:
+        scope_filters.append(
+            (MemorySyncEvent.scope == MemoryScope.WORKSPACE.value)
+            & (MemorySyncEvent.owner_id.in_(allowed_ws))
+        )
+        scope_filters.append(
+            (MemorySyncEvent.scope == MemoryScope.REPOSITORY.value)
+            & (MemorySyncEvent.workspace_id.in_(allowed_ws))
+        )
+
+    stmt = select(MemorySyncEvent).where(or_(*scope_filters))
+    if repo_id:
+        stmt = stmt.where(MemorySyncEvent.repo_id == repo_id)
+    if event_status:
+        stmt = stmt.where(MemorySyncEvent.status == event_status.upper())
+
+    events = (
+        await db.scalars(stmt.order_by(desc(MemorySyncEvent.created_at)).offset(offset).limit(limit))
+    ).all()
+
+    audit_filters: list[Any] = [
+        (MemoryOperationAudit.scope == MemoryScope.USER.value)
+        & (MemoryOperationAudit.owner_id == current_user.id)
+    ]
+    if allowed_ws:
+        audit_filters.append(MemoryOperationAudit.workspace_id.in_(allowed_ws))
+
+    audits = (
+        await db.scalars(
+            select(MemoryOperationAudit)
+            .where(or_(*audit_filters))
+            .order_by(desc(MemoryOperationAudit.created_at))
+            .limit(20)
+        )
+    ).all()
+
+    return {
+        "events": [
+            {
+                "id": e.id,
+                "scope": e.scope,
+                "owner_id": e.owner_id,
+                "workspace_id": e.workspace_id,
+                "repo_id": e.repo_id,
+                "event_type": e.event_type,
+                "source_ref": e.source_ref,
+                "title": e.title,
+                "status": e.status,
+                "attempt_count": e.attempt_count,
+                "last_error": e.last_error,
+                "created_at": e.created_at,
+                "last_attempted_at": e.last_attempted_at,
+                "synced_at": e.synced_at,
+            }
+            for e in events
+        ],
+        "audits": [
+            {
+                "id": a.id,
+                "scope": a.scope,
+                "operation": a.operation,
+                "status": a.status,
+                "detail": a.detail,
+                "created_at": a.created_at,
+            }
+            for a in audits
+        ],
+    }
+
+
+@router.post("/sync/retry")
+async def retry_sync_events(
+    body: RetrySyncRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Re-queues FAILED / DEAD_LETTER / AWAITING_APPROVAL events inside authorized scopes."""
+    ws_ids = sorted(await get_user_workspace_ids(current_user.id, db))
+    if body.workspace_id and body.workspace_id not in ws_ids:
+        raise HTTPException(status_code=403, detail="Workspace access denied.")
+    if body.repo_id:
+        repo = await db.get(Repository, body.repo_id)
+        if repo is None or repo.workspace_id not in ws_ids:
+            raise HTTPException(status_code=403, detail="Repository access denied.")
+
+    stmt = select(MemorySyncEvent).where(
+        MemorySyncEvent.status.in_(["FAILED", "DEAD_LETTER", "AWAITING_APPROVAL", "PENDING"])
+    )
+    if body.event_ids:
+        stmt = stmt.where(MemorySyncEvent.id.in_(body.event_ids))
+    if body.workspace_id:
+        stmt = stmt.where(MemorySyncEvent.workspace_id == body.workspace_id)
+    if body.repo_id:
+        stmt = stmt.where(MemorySyncEvent.repo_id == body.repo_id)
+
+    auth_filters: list[Any] = [
+        (MemorySyncEvent.scope == MemoryScope.USER.value) & (MemorySyncEvent.owner_id == current_user.id)
+    ]
+    if ws_ids:
+        auth_filters.append(MemorySyncEvent.workspace_id.in_(ws_ids))
+    stmt = stmt.where(or_(*auth_filters))
+
+    candidates = (await db.scalars(stmt.limit(50))).all()
+    now = datetime.utcnow()
+    requeued = 0
+    for ev in candidates:
+        ev.status = "PENDING"
+        ev.next_retry_at = now
+        ev.attempt_count = 0 if ev.attempt_count >= 5 else ev.attempt_count
+        requeued += 1
+
+    await record_memory_audit(
+        db,
+        scope=MemoryScope.REPOSITORY if body.repo_id else (MemoryScope.WORKSPACE if body.workspace_id else MemoryScope.USER),
+        owner_id=body.repo_id or body.workspace_id or current_user.id,
+        operation="memory.sync.retry",
+        status="queued",
+        user_id=current_user.id,
+        workspace_id=body.workspace_id,
+        repo_id=body.repo_id,
+        detail=f"Re-queued {requeued} memory synchronization event(s).",
+    )
+    await db.commit()
+
+    dispatch_summary: dict[str, int] | None = None
+    if body.dispatch_now and requeued > 0 and get_settings().geniffy_enabled:
+        dispatch_summary = await process_pending_memory_sync_events(
+            db,
+            limit=min(25, requeued),
+            wait_for_indexing=body.wait_for_indexing,
+        )
+        await db.commit()
+
+    return {"requeued": requeued, "dispatch": dispatch_summary}
+
+
+@router.post("/ask")
+async def ask_memory_question(
+    body: AskMemoryRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Answers a repository/workspace/user engineering question grounded in Geniffy memory."""
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    if not svc.client.enabled:
+        raise HTTPException(status_code=503, detail="Geniffy memory is disabled.")
+    try:
+        ans = await svc.ask_scope(scope=scope_enum, owner_id=owner_id, question=body.question)
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.ask",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Asked grounded memory question in {scope_enum.value}",
+    )
+    await db.commit()
+    return ans
+
+
+@router.post("/handoff")
+async def create_session_handoff(
+    body: HandoffCreateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Saves a structured engineering session handoff (DONE/NEXT/BROKEN/FAILED/VERIFIED) to Geniffy."""
+    try:
+        owner_id, ws_id, r_id, repo_full_name = await authorize_scope(
+            db,
+            user=current_user,
+            scope=MemoryScope.REPOSITORY,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    ver_status = (
+        VerificationStatus.VERIFIED
+        if body.verified is True
+        else (VerificationStatus.FAILED if body.verified is False else VerificationStatus.HISTORICAL)
+    )
+    handoff = StructuredHandoffPayload(
+        repository=repo_full_name or owner_id,
+        branch=body.branch,
+        commit_sha=body.commit_sha,
+        session_id=body.session_id,
+        done=body.done,
+        next_steps=body.next_steps,
+        broken=body.broken,
+        failed_approaches=body.failed_approaches,
+        verified_knowledge=body.verified_knowledge,
+        files_changed=body.files_changed,
+        evidence=body.evidence,
+        verification_status=ver_status,
+    )
+    event_row = await enqueue_session_handoff_event(
+        db,
+        repo_id=owner_id,
+        repository=repo_full_name or owner_id,
+        handoff=handoff,
+        user_id=current_user.id,
+        workspace_id=ws_id,
+    )
+    if event_row is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Handoff rejected by sanitization or repository memory is disabled/pending deletion.",
+        )
+    await db.commit()
+
+    dispatch_summary: dict[str, int] | None = None
+    if body.dispatch_now and get_settings().geniffy_enabled:
+        dispatch_summary = await process_pending_memory_sync_events(
+            db,
+            limit=5,
+            event_id=event_row.id,
+            wait_for_indexing=body.wait_for_indexing,
+        )
+        await db.commit()
+        await db.refresh(event_row)
+
+    return {
+        "event_id": event_row.id,
+        "status": event_row.status,
+        "space_id": event_row.space_id,
+        "external_source_id": event_row.external_source_id,
+        "last_error": event_row.last_error,
+        "dispatch": dispatch_summary,
+    }
+
+
+@router.post("/demo/cross-agent")
+async def run_cross_agent_continuity_demo(
+    body: CrossAgentDemoRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Executes a real two-session Geniffy continuity trace (never fabricates or uses Postgres history)."""
+    try:
+        owner_id, ws_id, r_id, repo_full_name = await authorize_scope(
+            db,
+            user=current_user,
+            scope=MemoryScope.REPOSITORY,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    if not svc.client.enabled or (not svc.client.is_configured and svc.client._client_factory is None):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Geniffy continuity demo unavailable: GENIFFY_ENABLED is false or API key is missing.",
+        )
+
+    health = await svc.health()
+    if not health.connected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Geniffy continuity demo unavailable: {health.detail or health.status}",
+        )
+
+    repo_name = repo_full_name or owner_id
+    run_tag = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    agent_a_session = f"demo-agent-a-{run_tag}"
+    agent_b_session = f"demo-agent-b-{run_tag}"
+
+    # Agent A step 1: Record confirmed failed approach + verified fix + structured handoff
+    ev_fail = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=owner_id,
+        requested_event_type=MemoryEventType.REPAIR_FAILED,
+        source_ref=f"{agent_a_session}:fail",
+        title=f"[Demo Failed Approach] {body.issue_title[:90]}",
+        summary=f"Agent A attempted naive retry loop for '{body.issue_title}', which caused connection exhaustion.",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=owner_id,
+        repository=repo_name,
+        root_cause="Pool size exhaustion from unbounded concurrent retries without NullPool/pool_pre_ping.",
+        resolution="Disabling timeout limits increased hang duration and failed load tests.",
+        verification="pytest tests/integration/test_pool.py failed (exit=1).",
+        failed_command="pytest tests/integration/test_pool.py",
+        session_id=agent_a_session,
+        evidence={"tests_status": "failed", "tests_passed": False, "outcome": "failed"},
+    )
+    ev_ok = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=owner_id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref=f"{agent_a_session}:verified",
+        title=f"[Demo Verified Fix] {body.issue_title[:90]}",
+        summary="Bounded pool_pre_ping + explicit timeout=15s resolved async pool exhaustion and passed load verification.",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=owner_id,
+        repository=repo_name,
+        resolution="Enabled pool_pre_ping=True and bounded request timeout to 15s.",
+        verification="pytest tests/integration/test_pool.py passed (12 passed).",
+        session_id=agent_a_session,
+        evidence={"tests_status": "passed", "tests_passed": True, "outcome": "verified"},
+    )
+    handoff = StructuredHandoffPayload(
+        repository=repo_name,
+        branch="main",
+        session_id=agent_a_session,
+        done=f"Diagnosed and verified fix for '{body.issue_title}' in Agent A session {agent_a_session}.",
+        next_steps="Verify staging worker timeout config matches 15s pool policy and monitor metrics.",
+        broken="Staging worker env var documentation still needs timeout audit.",
+        failed_approaches="Unbounded retry loop failed pytest integration load test (exit=1).",
+        verified_knowledge="pool_pre_ping=True + 15s timeout eliminated pool drops with 12/12 tests passing.",
+        evidence="pytest tests/integration/test_pool.py: 12 passed.",
+        verification_status=VerificationStatus.VERIFIED,
+    )
+    ev_handoff = await enqueue_session_handoff_event(
+        db,
+        repo_id=owner_id,
+        repository=repo_name,
+        handoff=handoff,
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        source_ref=f"{agent_a_session}:handoff",
+    )
+    await db.commit()
+
+    sync_res = await process_pending_memory_sync_events(
+        db,
+        limit=10,
+        memory_service=svc,
+        wait_for_indexing=body.wait_for_indexing,
+        wait_timeout_seconds=25.0,
+    )
+    await db.commit()
+
+    if sync_res.get("synced", 0) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Geniffy memory synchronization did not confirm remote writes; demo aborted without faking continuity.",
+        )
+
+    # Agent B step 2: Completely fresh session retrieving strictly via Geniffy (zero Postgres chat history)
+    agent_b_ctx = await retrieve_authorized_context(
+        db,
+        task_query=body.issue_title,
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=owner_id,
+        memory_service=svc,
+    )
+    return {
+        "repository": repo_name,
+        "provider_source": "geniffy",
+        "space_id": agent_b_ctx.space_ids.get("repository"),
+        "agent_a": {
+            "session_id": agent_a_session,
+            "failed_event_id": ev_fail.id if ev_fail else None,
+            "verified_event_id": ev_ok.id if ev_ok else None,
+            "handoff_event_id": ev_handoff.id if ev_handoff else None,
+            "sync": sync_res,
+        },
+        "agent_b": {
+            "session_id": agent_b_session,
+            "conversation_history_reused": False,
+            "briefing_present": agent_b_ctx.briefing_present,
+            "briefing_preview": agent_b_ctx.briefing_preview,
+            "memory_count": agent_b_ctx.memory_count,
+            "failed_attempts_count": agent_b_ctx.failed_attempts_count,
+            "verified_fixes_count": agent_b_ctx.verified_fixes_count,
+            "handoffs_count": agent_b_ctx.handoffs_count,
+            "sources": agent_b_ctx.sources_summary,
+            "degraded": bool(agent_b_ctx.scopes_degraded),
+            "degraded_reason": agent_b_ctx.degraded_reason,
+            "prompt_block": agent_b_ctx.prompt_block,
+        },
+    }
+
+
+@router.get("/usage")
+async def get_memory_usage(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Returns Geniffy monthly usage details if backend configured."""
+    svc = get_memory_service()
+    summary = await svc.usage()
+    return summary.model_dump()
+
+
+@router.post("/export")
+async def export_memory_scope(
+    body: ExportMemoryRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Exports authorized memories for portability using Geniffy's official export API."""
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    if not svc.client.enabled or (not svc.client.is_configured and svc.client._client_factory is None):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Geniffy integration is disabled; no remote memories available to export.",
+        )
+
+    try:
+        exported = await svc.export_scope(scope=scope_enum, owner_id=owner_id)
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.export",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Exported {scope_enum.value} memory space",
+    )
+    await db.commit()
+    return {
+        "scope": scope_enum.value,
+        "owner_id": owner_id,
+        "exported_at": datetime.utcnow().isoformat(),
+        "data": exported,
+    }
+
+
+async def _delete_scope_handler(
+    *,
+    scope: MemoryScope,
+    expected_confirmation: str,
+    body: DeleteScopeRequest,
+    user: User,
+    db: AsyncSession,
+) -> dict[str, Any]:
+    if body.confirmation.strip() != expected_confirmation:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Type '{expected_confirmation}' exactly to confirm deletion.",
+        )
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=user,
+            scope=scope,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    ok, err = await delete_scope_space(
+        db,
+        scope=scope,
+        owner_id=owner_id,
+        user_id=user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+    )
+    await db.commit()
+    if not ok:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"External Geniffy deletion failed; retryable state preserved ({err}).",
+        )
+    return {"status": "deleted", "scope": scope.value, "owner_id": owner_id}
+
+
+@router.delete("/user")
+async def delete_user_memory(
+    body: DeleteScopeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await _delete_scope_handler(
+        scope=MemoryScope.USER,
+        expected_confirmation="DELETE USER MEMORY",
+        body=body,
+        user=current_user,
+        db=db,
+    )
+
+
+@router.delete("/workspace")
+async def delete_workspace_memory(
+    body: DeleteScopeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await _delete_scope_handler(
+        scope=MemoryScope.WORKSPACE,
+        expected_confirmation="DELETE WORKSPACE MEMORY",
+        body=body,
+        user=current_user,
+        db=db,
+    )
+
+
+@router.delete("/repository")
+async def delete_repository_memory(
+    body: DeleteScopeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await _delete_scope_handler(
+        scope=MemoryScope.REPOSITORY,
+        expected_confirmation="DELETE REPOSITORY MEMORY",
+        body=body,
+        user=current_user,
+        db=db,
+    )
+
+
+async def _repo_project_name(db: AsyncSession, repo_id: str | None) -> str | None:
+    if not repo_id:
+        return None
+    repo_row = await db.get(Repository, repo_id)
+    return repo_row.full_name if repo_row else None
+
+
+@router.get("/skills")
+async def list_scope_skills(
+    scope: Literal["user", "workspace", "repository"] = Query(default="repository"),
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Lists active, retired, and monthly-outcome metrics for Geniffy Skills in an authorized scope."""
+    scope_enum = MemoryScope(scope)
+    try:
+        owner_id, _, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    project = await _repo_project_name(db, r_id)
+    try:
+        snapshot = await svc.get_skills_overview(
+            scope=scope_enum,
+            owner_id=owner_id,
+            project=project,
+            limit=limit,
+        )
+        return snapshot.model_dump()
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+
+@router.post("/skills/{skill_id}/outcome")
+async def record_skill_outcome(
+    skill_id: int,
+    body: SkillOutcomeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Records whether a Geniffy repair skill helped resolve an issue."""
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    if not svc.client.enabled or (not svc.client.is_configured and svc.client._client_factory is None):
+        raise HTTPException(status_code=503, detail="Geniffy memory integration is disabled.")
+    try:
+        result = await svc.client.record_skill_outcome(
+            space_id=svc.space_id_for(scope_enum, owner_id),
+            skill_id=skill_id,
+            helped=body.helped,
+        )
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.skills.outcome",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Skill #{skill_id} outcome helped={body.helped}",
+    )
+    await db.commit()
+    return {"status": "recorded", "skill_id": skill_id, "helped": body.helped, "result": result}
+
+
+@router.post("/skills/{skill_id}/retire")
+async def retire_skill_route(
+    skill_id: int,
+    body: SkillMutationRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    try:
+        result = await svc.retire_scope_skill(scope=scope_enum, owner_id=owner_id, skill_id=skill_id)
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.skills.retired",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Retired skill #{skill_id}",
+    )
+    await db.commit()
+    return {"status": "retired", "skill_id": skill_id, "result": result}
+
+
+@router.post("/skills/{skill_id}/restore")
+async def restore_skill_route(
+    skill_id: int,
+    body: SkillMutationRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    try:
+        result = await svc.restore_scope_skill(scope=scope_enum, owner_id=owner_id, skill_id=skill_id)
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.skills.restored",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Restored skill #{skill_id}",
+    )
+    await db.commit()
+    return {"status": "restored", "skill_id": skill_id, "result": result}
+
+
+@router.get("/timeline")
+async def get_scope_timeline(
+    scope: Literal["user", "workspace", "repository"] = Query(default="repository"),
+    workspace_id: str | None = Query(default=None),
+    repo_id: str | None = Query(default=None),
+    intention_status: Literal["open", "done", "all"] = Query(default="open"),
+    limit: int = Query(default=25, ge=1, le=100),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Returns structured Geniffy timeline state (now, episodes, lessons, open intentions)."""
+    scope_enum = MemoryScope(scope)
+    try:
+        owner_id, _, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    project = await _repo_project_name(db, r_id)
+    try:
+        snap = await svc.get_timeline_state(
+            scope=scope_enum,
+            owner_id=owner_id,
+            project=project,
+            limit=limit,
+            intention_status=intention_status,
+        )
+        return snap.model_dump()
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+
+@router.patch("/intentions/{intention_id}")
+async def update_intention_route(
+    intention_id: int,
+    body: IntentionUpdateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, _ = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+            require_write=(scope_enum != MemoryScope.USER),
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    try:
+        result = await svc.update_intention_status(
+            scope=scope_enum,
+            owner_id=owner_id,
+            intention_id=intention_id,
+            status=body.status,
+        )
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=exc.status_code or 502, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.intentions.updated",
+        status="succeeded",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Intention #{intention_id} -> {body.status}",
+    )
+    await db.commit()
+    return {"status": body.status, "intention_id": intention_id, "result": result}

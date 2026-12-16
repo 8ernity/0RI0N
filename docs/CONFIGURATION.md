@@ -196,3 +196,19 @@ A checked-in `.orion/policy.yml` can disable triage, disallow label application,
 ### Cost and provider accounting
 
 Prompt-cache usage and model prices are provider-dependent and may be unavailable. Persist `estimated_cost`, its calculation version and an `estimated=true` flag; missing data must not be converted to a fake zero. Provider fallback from an allowed region to a disallowed one is forbidden even if the model call would otherwise succeed.
+
+## 9. Geniffy Persistent Memory Configuration
+
+Configure Geniffy exclusively on backend API and Celery worker services (never in web or Tauri frontend bundles):
+
+```env
+GENIFFY_ENABLED=false
+GENIFFY_API_KEY=
+GENIFFY_ENVIRONMENT=staging
+GENIFFY_REQUEST_TIMEOUT_SECONDS=15
+GENIFFY_MAX_RETRIES=5
+```
+
+- When `GENIFFY_ENABLED=false`, zero Geniffy API calls are made and ORION runs normally on PostgreSQL.
+- In `staging` and `production`, setting `GENIFFY_ENABLED=true` requires a non-empty `GENIFFY_API_KEY` at startup (`validate_production_security`).
+- Staging and production use isolated `GENIFFY_ENVIRONMENT` space prefixes so staging tests never pollute production memory spaces.

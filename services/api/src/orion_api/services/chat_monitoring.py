@@ -158,6 +158,8 @@ async def post_scan_findings_to_session(
             .limit(10)
         )
     ).all()
+    if not findings:
+        return None
 
     breakdown_parts = []
     if scan.critical_count:

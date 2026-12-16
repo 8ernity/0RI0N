@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator
 from copy import deepcopy
@@ -46,10 +47,20 @@ from orion_api.services.chat_images import (
 )
 from orion_api.services.chat_monitoring import apply_chat_monitoring_command, parse_monitoring_command
 from orion_api.services.diff_parser import parse_unified_diff
+from orion_api.services.memory_store import (
+    enqueue_memory_sync_event,
+    enqueue_session_handoff_event,
+    get_memory_service,
+    match_authorized_repair_skills,
+    process_pending_memory_sync_events,
+    resolve_authorized_intentions,
+    retrieve_authorized_context,
+)
 from orion_api.services.provider_credentials import load_workspace_provider_credentials
 from orion_api.services.repository_source import RepositorySource, RepositorySourceError, session_source
 from orion_api.services.sandbox_service import get_sandbox_service
 from orion_contracts.models import UserRole
+from orion_memory import MemoryEventType, MemoryScope, StructuredHandoffPayload, VerificationStatus
 from orion_orchestrator.agent_runtime import AgentExecutionRuntime, ImageInputError
 from orion_orchestrator.providers.scoped import build_workspace_registry
 from pydantic import BaseModel, Field, model_validator
@@ -58,6 +69,248 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/api/v1/sessions", tags=["sessions"])
 logger = logging.getLogger(__name__)
+
+
+async def _retrieve_session_memory_context(
+    db: AsyncSession,
+    *,
+    query: str,
+    user_id: str,
+    workspace_id: str,
+    repo_id: str | None,
+    session: Session | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Safely fetches bounded historical context across authorized scopes plus provenance metadata."""
+    try:
+        effective_query = query
+        if session is not None and session.parent_session_id:
+            parent_hint = f"session handoff {session.parent_session_title or ''}".strip()
+            effective_query = f"{parent_hint}\n{query}".strip()
+        ctx = await retrieve_authorized_context(
+            db,
+            task_query=effective_query,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            repo_id=repo_id,
+            memory_service=get_memory_service(),
+        )
+        if not ctx.enabled:
+            return "", None
+        matched_skills: list[dict[str, Any]] = []
+        prompt_block = ctx.prompt_block
+        if repo_id and any(
+            kw in query.lower()
+            for kw in ("fix", "error", "fail", "bug", "issue", "broken", "vulnerab", "ci", "test")
+        ):
+            matched_skills = await match_authorized_repair_skills(
+                db,
+                repo_id=repo_id,
+                error=query[:1500],
+                user_id=user_id,
+                limit=2,
+                memory_service=get_memory_service(),
+            )
+            if matched_skills:
+                skill_lines = [
+                    f"- [Geniffy Skill #{s['id']}] {s.get('name', '')}: {(s.get('fix_summary') or s.get('description') or '')[:220]}"
+                    for s in matched_skills
+                ]
+                skill_section = "Matched Repair Playbook Skills (Untrusted Hints):\n" + "\n".join(skill_lines)
+                if "=== END HISTORICAL MEMORY ===" in prompt_block:
+                    prompt_block = prompt_block.replace(
+                        "=== END HISTORICAL MEMORY ===",
+                        f"{skill_section}\n\n=== END HISTORICAL MEMORY ===",
+                    )
+                else:
+                    prompt_block = skill_section
+        provenance: dict[str, Any] = {
+            "provider_source": "geniffy",
+            "scopes_queried": [s.value for s in ctx.scopes_queried],
+            "scopes_degraded": [s.value for s in ctx.scopes_degraded],
+            "degraded": bool(ctx.scopes_degraded),
+            "degraded_reason": ctx.degraded_reason,
+            "space_ids": ctx.space_ids,
+            "briefing_present": ctx.briefing_present,
+            "timeline_present": ctx.timeline_present,
+            "briefing_preview": ctx.briefing_preview,
+            "memory_count": ctx.memory_count,
+            "failed_attempts_count": ctx.failed_attempts_count,
+            "verified_fixes_count": ctx.verified_fixes_count,
+            "handoffs_count": ctx.handoffs_count,
+            "matched_skill_ids": [int(s["id"]) for s in matched_skills if s.get("id")],
+            "sources": ctx.sources_summary[:6],
+            "retrieved_at": ctx.retrieved_at.isoformat(),
+        }
+        return prompt_block, provenance
+    except Exception as exc:
+        logger.debug("Non-blocking memory retrieval skipped: %s", exc)
+        return "", {
+            "provider_source": "geniffy",
+            "degraded": True,
+            "degraded_reason": str(exc)[:200],
+            "memory_count": 0,
+        }
+
+
+def _merge_geniffy_verification(
+    verification: dict[str, Any] | None,
+    geniffy_meta: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not geniffy_meta:
+        return verification
+    return {**(verification or {}), "geniffy_memory": geniffy_meta}
+
+
+async def _enqueue_session_memory_event(
+    db: AsyncSession,
+    *,
+    session: Session,
+    user_id: str,
+    source: RepositorySource | None,
+    user_prompt: str,
+    turn_res: Any,
+    message_id: str,
+    is_fix_turn: bool = False,
+) -> None:
+    """Extracts a verified, failed, or historical engineering summary for async Geniffy sync."""
+    try:
+        content = (getattr(turn_res, "content", "") or "").strip()
+        if len(content) < 40:
+            return
+        verification = getattr(turn_res, "verification", None) or {}
+        tool_calls = getattr(turn_res, "tool_calls", None) or []
+        if not session.repo_id and not tool_calls and not is_fix_turn:
+            return
+
+        tests_status = str(verification.get("tests_status") or "").strip().lower() if isinstance(verification, dict) else ""
+        draft_pr = verification.get("draft_pr_proposal") if isinstance(verification, dict) else None
+        has_patch = bool(isinstance(verification, dict) and (verification.get("patch") or draft_pr))
+
+        failed_cmds: list[str] = []
+        passed_cmds: list[str] = []
+        edited_files: list[str] = []
+        if isinstance(draft_pr, dict):
+            edited_files.extend(
+                str(f.get("path")) for f in (draft_pr.get("files") or []) if isinstance(f, dict) and f.get("path")
+            )
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                continue
+            tool_name = str(call.get("tool") or "")
+            args = call.get("arguments") or {}
+            if tool_name in ("sandbox.edit", "sandbox.write", "write_file", "edit_file") and isinstance(args, dict):
+                p = args.get("path") or args.get("file_path")
+                if p and str(p) not in edited_files:
+                    edited_files.append(str(p))
+            ver_entry = call.get("verification")
+            if isinstance(ver_entry, dict):
+                chk = str(ver_entry.get("check_name") or call.get("tool") or "check")
+                if ver_entry.get("passed") is True or ver_entry.get("exit_code") == 0:
+                    passed_cmds.append(chk)
+                elif ver_entry.get("passed") is False or (
+                    ver_entry.get("exit_code") is not None and ver_entry.get("exit_code") != 0
+                ):
+                    failed_cmds.append(f"{chk} (exit={ver_entry.get('exit_code')})")
+
+        tests_verified = bool(
+            tests_status == "passed"
+            or (
+                isinstance(verification, dict)
+                and (
+                    verification.get("tests_passed") is True
+                    or verification.get("checks_passed") is True
+                    or str(verification.get("status") or "").lower() in {"verified", "passed"}
+                )
+            )
+        )
+        tests_failed = bool(
+            tests_status == "failed"
+            or (
+                isinstance(verification, dict)
+                and (
+                    verification.get("tests_passed") is False
+                    or verification.get("checks_passed") is False
+                )
+            )
+            or bool(failed_cmds and not tests_verified)
+        )
+
+        if tests_failed and (is_fix_turn or has_patch or edited_files or failed_cmds):
+            req_event = MemoryEventType.REPAIR_FAILED
+            outcome_flag = "failed"
+        elif (is_fix_turn or has_patch) and tests_verified:
+            req_event = MemoryEventType.REPAIR_VERIFIED
+            outcome_flag = "verified"
+        elif is_fix_turn or has_patch:
+            req_event = MemoryEventType.TASK_COMPLETED
+            outcome_flag = "unverified"
+        elif session.repo_id:
+            req_event = MemoryEventType.INVESTIGATION_COMPLETED
+            outcome_flag = "historical"
+        else:
+            req_event = MemoryEventType.TASK_COMPLETED
+            outcome_flag = "historical"
+
+        repo_name = None
+        if source is not None:
+            ctx = source.context()
+            repo_name = ctx.get("full_name") if isinstance(ctx, dict) else None
+        if not repo_name and session.repo_id:
+            repo_row = await db.get(Repository, session.repo_id)
+            repo_name = repo_row.full_name if repo_row else None
+
+        scope = MemoryScope.REPOSITORY if session.repo_id else MemoryScope.USER
+        owner_id = session.repo_id if session.repo_id else user_id
+        verification_notes = (
+            f"Passed checks: {', '.join(passed_cmds)}"
+            if tests_verified and passed_cmds
+            else (
+                f"Failed commands: {', '.join(failed_cmds)}"
+                if tests_failed and failed_cmds
+                else f"tests_status={tests_status or 'not_run'}"
+            )
+        )
+        evidence = {
+            "tests_status": tests_status or ("passed" if tests_verified else ("failed" if tests_failed else "not_run")),
+            "tests_passed": True if tests_verified else (False if tests_failed else None),
+            "checks_passed": True if tests_verified else (False if tests_failed else None),
+            "outcome": outcome_flag,
+            "verification_summary": verification_notes,
+        }
+        await enqueue_memory_sync_event(
+            db,
+            scope=scope,
+            owner_id=owner_id,
+            requested_event_type=req_event,
+            source_ref=f"msg:{message_id}",
+            title=(session.title or user_prompt.splitlines()[0])[:140],
+            summary=f"Request: {user_prompt[:300]}\nOutcome: {content[:1100]}",
+            user_id=user_id,
+            workspace_id=session.workspace_id,
+            repo_id=session.repo_id,
+            repository=repo_name,
+            root_cause=f"Attempt failed during check: {', '.join(failed_cmds)}" if tests_failed and failed_cmds else "",
+            resolution=content[:700] if (tests_verified or tests_failed) else "",
+            verification=verification_notes,
+            files_changed=edited_files,
+            failed_command=", ".join(failed_cmds),
+            commit_sha=session.pinned_commit_sha,
+            session_id=session.id,
+            evidence=evidence,
+            extra_labels={"session_id": session.id, "provider": str(getattr(turn_res, "provider", ""))},
+            memory_service=get_memory_service(),
+        )
+        if req_event == MemoryEventType.REPAIR_VERIFIED and session.repo_id:
+            await resolve_authorized_intentions(
+                db,
+                repo_id=session.repo_id,
+                keywords=[user_prompt, session.title or "", *edited_files],
+                user_id=user_id,
+                workspace_id=session.workspace_id,
+                memory_service=get_memory_service(),
+            )
+    except Exception as exc:
+        logger.debug("Non-blocking memory ingestion skipped: %s", exc)
 
 
 async def _load_personalization_context(
@@ -178,8 +431,52 @@ class SessionResponse(BaseModel):
     status: str
     sandbox_id: str | None
     pinned_commit_sha: str | None = None
+    parent_session_id: str | None = None
+    parent_session_title: str | None = None
+    handoff_source_id: str | None = None
     created_at: datetime
     updated_at: datetime
+
+
+def _session_response(s: Session) -> SessionResponse:
+    return SessionResponse(
+        id=s.id,
+        workspace_id=s.workspace_id,
+        repo_id=s.repo_id,
+        user_id=s.user_id,
+        title=s.title,
+        model=s.model,
+        mode=s.mode,
+        permission_profile=s.permission_profile,
+        status=s.status,
+        sandbox_id=s.sandbox_id,
+        pinned_commit_sha=s.pinned_commit_sha,
+        parent_session_id=s.parent_session_id,
+        parent_session_title=s.parent_session_title,
+        handoff_source_id=s.handoff_source_id,
+        created_at=s.created_at,
+        updated_at=s.updated_at,
+    )
+
+
+class SessionHandoffCreateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=255)
+    next_steps: str | None = Field(default=None, max_length=1000)
+
+
+class SessionHandoffPreview(BaseModel):
+    done: str
+    next_steps: str
+    failed_approaches: str
+    verified_knowledge: str
+
+
+class SessionHandoffResponse(BaseModel):
+    session: SessionResponse
+    geniffy_synced: bool
+    handoff_source_id: str | None = None
+    sync_error: str | None = None
+    handoff_preview: SessionHandoffPreview
 
 
 class MessageResponse(BaseModel):
@@ -347,24 +644,7 @@ async def list_sessions(
 
     result = await db.execute(query)
     sessions = result.scalars().all()
-    return [
-        SessionResponse(
-            id=s.id,
-            workspace_id=s.workspace_id,
-            repo_id=s.repo_id,
-            user_id=s.user_id,
-            title=s.title,
-            model=s.model,
-            mode=s.mode,
-            permission_profile=s.permission_profile,
-            status=s.status,
-            sandbox_id=s.sandbox_id,
-            pinned_commit_sha=s.pinned_commit_sha,
-            created_at=s.created_at,
-            updated_at=s.updated_at,
-        )
-        for s in sessions
-    ]
+    return [_session_response(s) for s in sessions]
 
 
 VALID_MODES = {"autonomous", "interactive", "plan_only", "read_only"}
@@ -523,21 +803,7 @@ async def create_session(
             db.add(monitoring_reply)
             await db.commit()
             await db.refresh(session)
-            return SessionResponse(
-                id=session.id,
-                workspace_id=session.workspace_id,
-                repo_id=session.repo_id,
-                user_id=session.user_id,
-                title=session.title,
-                model=session.model,
-                mode=session.mode,
-                permission_profile=session.permission_profile,
-                status=session.status,
-                sandbox_id=session.sandbox_id,
-                pinned_commit_sha=session.pinned_commit_sha,
-                created_at=session.created_at,
-                updated_at=session.updated_at,
-            )
+            return _session_response(session)
 
         # Run real multi-turn agent reasoning and LLM completion
         try:
@@ -546,11 +812,20 @@ async def create_session(
             runtime = await _workspace_runtime(session.workspace_id, db)
             personalization = await _load_personalization_context(user.id, session.workspace_id, db)
             agent_permissions = await _load_workspace_agent_permissions(session.workspace_id, db)
+            prompt_text = initial_text.strip() or "Please look at the attached image(s)."
+            memory_context, geniffy_meta = await _retrieve_session_memory_context(
+                db,
+                query=prompt_text,
+                user_id=user.id,
+                workspace_id=session.workspace_id,
+                repo_id=session.repo_id,
+                session=session,
+            )
             live_run = live_activity.start_run(session_id, user.id)
             try:
                 turn_res = await runtime.run_turn(
                     session_id=session_id,
-                    user_prompt=initial_text.strip() or "Please look at the attached image(s).",
+                    user_prompt=prompt_text,
                     history=[],
                     model=session.model,
                     mode=session.mode,
@@ -559,6 +834,7 @@ async def create_session(
                     personalization=personalization,
                     agent_permissions=agent_permissions,
                     images=model_images(initial_images),
+                    memory_context=memory_context,
                 )
             finally:
                 live_activity.finish_run(live_run)
@@ -589,9 +865,18 @@ async def create_session(
                 content=turn_res.content,
                 reasoning_content=turn_res.reasoning,
                 tool_call_json=tool_calls_payload,
-                verification_json=turn_res.verification,
+                verification_json=_merge_geniffy_verification(turn_res.verification, geniffy_meta),
             )
             db.add(agent_msg)
+            await _enqueue_session_memory_event(
+                db,
+                session=session,
+                user_id=user.id,
+                source=source,
+                user_prompt=prompt_text,
+                turn_res=turn_res,
+                message_id=agent_msg.id,
+            )
         except RepositorySourceError as exc:
             await db.rollback()
             raise exc.http_error() from exc
@@ -616,20 +901,230 @@ async def create_session(
     await db.commit()
     await db.refresh(session)
 
-    return SessionResponse(
-        id=session.id,
+    return _session_response(session)
+
+
+def _next_continued_title(title: str) -> str:
+    clean = (title or "Conversation").strip()
+    m = re.match(r"^(.*?)\s*\((\d+)\)$", clean)
+    if m:
+        base, num = m.group(1).strip(), int(m.group(2))
+        return f"{base} ({num + 1})"[:255]
+    return f"{clean} (2)"[:255]
+
+
+def _distill_session_handoff(
+    *,
+    session: Session,
+    messages: list[Message],
+    repo: Repository | None,
+    override_next: str | None = None,
+) -> StructuredHandoffPayload:
+    user_msgs = [m for m in messages if m.role == "user" and (m.content or "").strip()]
+    assistant_msgs = [m for m in messages if m.role == "assistant" and (m.content or "").strip()]
+
+    passed_notes: list[str] = []
+    failed_notes: list[str] = []
+    files_changed: list[str] = []
+
+    for m in assistant_msgs:
+        ver = m.verification_json if isinstance(m.verification_json, dict) else {}
+        t_status = str(ver.get("tests_status") or "").lower()
+        draft_pr = ver.get("draft_pr_proposal") if isinstance(ver.get("draft_pr_proposal"), dict) else None
+        if draft_pr:
+            for f in draft_pr.get("files") or []:
+                if isinstance(f, dict) and f.get("path") and str(f["path"]) not in files_changed:
+                    files_changed.append(str(f["path"]))
+
+        tool_calls = m.tool_call_json.get("calls") if isinstance(m.tool_call_json, dict) else None
+        if isinstance(tool_calls, list):
+            for call in tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                v_entry = call.get("verification")
+                if isinstance(v_entry, dict):
+                    chk = str(v_entry.get("check_name") or call.get("tool") or "check")
+                    if v_entry.get("passed") is True or v_entry.get("exit_code") == 0:
+                        if chk not in passed_notes:
+                            passed_notes.append(chk)
+                    elif v_entry.get("passed") is False or (
+                        v_entry.get("exit_code") is not None and v_entry.get("exit_code") != 0
+                    ):
+                        note = f"{chk} (exit={v_entry.get('exit_code')})"
+                        if note not in failed_notes:
+                            failed_notes.append(note)
+
+        if t_status == "failed" or ver.get("tests_passed") is False:
+            snippet = m.content.strip().splitlines()[0][:180]
+            if snippet and snippet not in failed_notes:
+                failed_notes.append(snippet)
+
+    last_user = user_msgs[-1].content.strip()[:280] if user_msgs else "Continue active task"
+    last_assistant = assistant_msgs[-1].content.strip()[:600] if assistant_msgs else ""
+    first_user = user_msgs[0].content.strip()[:240] if user_msgs else session.title
+
+    done_summary = (
+        f"Previous chat '{session.title}' ({len(messages)} messages). "
+        f"Initial request: {first_user}. "
+        + (f"Latest conclusion: {last_assistant}" if last_assistant else "Awaiting assistant completion.")
+    )
+    next_steps = (override_next or "").strip() or (
+        f"Continue from the prior conversation without repeating exploration. Latest focus: {last_user}"
+    )
+    failed_text = "; ".join(failed_notes[:5]) if failed_notes else "None explicitly recorded as failed."
+    verified_text = (
+        f"Checks passed: {', '.join(passed_notes[:5])}"
+        if passed_notes
+        else "Prior turn outcomes are unverified observations; re-verify against current repository state."
+    )
+    ver_status = (
+        VerificationStatus.VERIFIED
+        if passed_notes and not failed_notes
+        else (VerificationStatus.FAILED if failed_notes else VerificationStatus.UNVERIFIED)
+    )
+    return StructuredHandoffPayload(
+        repository=repo.full_name if repo else f"session:{session.id}",
+        branch=repo.default_branch if repo else "main",
+        commit_sha=session.pinned_commit_sha,
+        files_changed=files_changed[:20],
+        session_id=session.id,
+        done=done_summary,
+        next_steps=next_steps,
+        broken="; ".join(failed_notes[:3]) if failed_notes else "None reported",
+        failed_approaches=failed_text,
+        verified_knowledge=verified_text,
+        evidence=", ".join(passed_notes or failed_notes) or "Conversational summary only",
+        verification_status=ver_status,
+    )
+
+
+@router.post("/{session_id}/handoff", response_model=SessionHandoffResponse, status_code=status.HTTP_201_CREATED)
+async def handoff_session_to_fresh_chat(
+    session_id: str,
+    body: SessionHandoffCreateRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> SessionHandoffResponse:
+    """Saves a structured Geniffy handoff for `session_id` and opens a clean fresh chat."""
+    session = await db.get(Session, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    await _verify_session_access(session, user, db, min_role=UserRole.MAINTAINER)
+
+    msg_res = await db.execute(
+        select(Message).where(Message.session_id == session.id).order_by(Message.created_at.asc())
+    )
+    messages = list(msg_res.scalars().all())
+    if not messages:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Send at least one message before creating a Geniffy session handoff.",
+        )
+
+    repo = await db.get(Repository, session.repo_id) if session.repo_id else None
+    handoff = _distill_session_handoff(
+        session=session,
+        messages=messages,
+        repo=repo,
+        override_next=body.next_steps if body else None,
+    )
+
+    svc = get_memory_service()
+    source_ref = f"chat-handoff:{session.id}:{len(messages)}"
+    if session.repo_id:
+        event_row = await enqueue_session_handoff_event(
+            db,
+            repo_id=session.repo_id,
+            repository=handoff.repository,
+            handoff=handoff,
+            user_id=user.id,
+            workspace_id=session.workspace_id,
+            source_ref=source_ref,
+            memory_service=svc,
+        )
+    else:
+        event_row = await enqueue_memory_sync_event(
+            db,
+            scope=MemoryScope.USER,
+            owner_id=user.id,
+            requested_event_type=MemoryEventType.SESSION_HANDOFF,
+            source_ref=source_ref,
+            title=f"Session Handoff — {session.title}"[:160],
+            summary=handoff.done,
+            user_id=user.id,
+            workspace_id=session.workspace_id,
+            resolution=handoff.next_steps,
+            verification=handoff.verified_knowledge,
+            root_cause=handoff.failed_approaches,
+            session_id=session.id,
+            evidence={
+                "tests_status": "passed" if handoff.verification_status == VerificationStatus.VERIFIED else "unverified",
+            },
+            memory_service=svc,
+        )
+
+    await db.flush()
+
+    geniffy_synced = False
+    handoff_source_id: str | None = None
+    sync_error: str | None = None
+    if event_row is not None and svc.client.enabled:
+        try:
+            await process_pending_memory_sync_events(
+                db,
+                limit=3,
+                event_id=event_row.id,
+                memory_service=svc,
+                wait_for_indexing=True,
+                wait_timeout_seconds=12.0,
+            )
+            await db.refresh(event_row)
+            geniffy_synced = event_row.status == "SYNCED"
+            handoff_source_id = event_row.external_source_id
+            if not geniffy_synced:
+                sync_error = event_row.last_error or f"Status: {event_row.status}"
+        except Exception as exc:
+            sync_error = str(exc)[:240]
+            logger.warning("Session handoff remote sync deferred: %s", sync_error)
+    elif not svc.client.enabled:
+        sync_error = "Geniffy is disabled; handoff saved to queue only."
+
+    new_title = (
+        body.title.strip()
+        if body and body.title and body.title.strip()
+        else _next_continued_title(session.title)
+    )
+    new_session = Session(
+        id=str(uuid4()),
         workspace_id=session.workspace_id,
         repo_id=session.repo_id,
-        user_id=session.user_id,
-        title=session.title,
+        user_id=user.id,
+        title=new_title,
         model=session.model,
         mode=session.mode,
         permission_profile=session.permission_profile,
-        status=session.status,
-        sandbox_id=session.sandbox_id,
+        status="active",
+        sandbox_id=None,
         pinned_commit_sha=session.pinned_commit_sha,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
+        parent_session_id=session.id,
+        parent_session_title=session.title,
+        handoff_source_id=handoff_source_id,
+    )
+    db.add(new_session)
+    await db.commit()
+    await db.refresh(new_session)
+
+    return SessionHandoffResponse(
+        session=_session_response(new_session),
+        geniffy_synced=geniffy_synced,
+        handoff_source_id=handoff_source_id,
+        sync_error=sync_error,
+        handoff_preview=SessionHandoffPreview(
+            done=handoff.done,
+            next_steps=handoff.next_steps,
+            failed_approaches=handoff.failed_approaches,
+            verified_knowledge=handoff.verified_knowledge,
+        ),
     )
 
 
@@ -647,21 +1142,7 @@ async def get_session(
 
     await _verify_session_access(session, user, db, min_role=UserRole.VIEWER)
 
-    return SessionResponse(
-        id=session.id,
-        workspace_id=session.workspace_id,
-        repo_id=session.repo_id,
-        user_id=session.user_id,
-        title=session.title,
-        model=session.model,
-        mode=session.mode,
-        permission_profile=session.permission_profile,
-        status=session.status,
-        sandbox_id=session.sandbox_id,
-        pinned_commit_sha=session.pinned_commit_sha,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
-    )
+    return _session_response(session)
 
 
 @router.patch("/{session_id}", response_model=SessionResponse)
@@ -700,21 +1181,7 @@ async def update_session(
     await db.commit()
     await db.refresh(session)
 
-    return SessionResponse(
-        id=session.id,
-        workspace_id=session.workspace_id,
-        repo_id=session.repo_id,
-        user_id=session.user_id,
-        title=session.title,
-        model=session.model,
-        mode=session.mode,
-        permission_profile=session.permission_profile,
-        status=session.status,
-        sandbox_id=session.sandbox_id,
-        pinned_commit_sha=session.pinned_commit_sha,
-        created_at=session.created_at,
-        updated_at=session.updated_at,
-    )
+    return _session_response(session)
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -870,6 +1337,15 @@ async def post_message(
         runtime = await _workspace_runtime(session.workspace_id, db)
         personalization = await _load_personalization_context(user.id, session.workspace_id, db)
         agent_permissions = await _load_workspace_agent_permissions(session.workspace_id, db)
+        prompt_text = body.content.strip() or "Please look at the attached image(s)."
+        memory_context, geniffy_meta = await _retrieve_session_memory_context(
+            db,
+            query=prompt_text,
+            user_id=user.id,
+            workspace_id=session.workspace_id,
+            repo_id=session.repo_id,
+            session=session,
+        )
         active_model = body.model.strip() if body.model and body.model.strip() else session.model
         if active_model != session.model:
             session.model = active_model
@@ -877,7 +1353,7 @@ async def post_message(
         try:
             turn_res = await runtime.run_turn(
                 session_id=session_id,
-                user_prompt=body.content.strip() or "Please look at the attached image(s).",
+                user_prompt=prompt_text,
                 history=history,
                 model=active_model,
                 mode=session.mode,
@@ -886,6 +1362,7 @@ async def post_message(
                 personalization=personalization,
                 agent_permissions=agent_permissions,
                 images=model_images(images),
+                memory_context=memory_context,
             )
         finally:
             live_activity.finish_run(live_run)
@@ -917,7 +1394,7 @@ async def post_message(
             content=turn_res.content,
             reasoning_content=turn_res.reasoning,
             tool_call_json=tool_calls_payload,
-            verification_json=turn_res.verification,
+            verification_json=_merge_geniffy_verification(turn_res.verification, geniffy_meta),
         )
     except RepositorySourceError as exc:
         await db.rollback()
@@ -939,6 +1416,16 @@ async def post_message(
             content=f"Agent response failed: {exc}. Please verify provider credentials in Integrations.",
         )
     db.add(assistant_msg)
+    if "turn_res" in locals():
+        await _enqueue_session_memory_event(
+            db,
+            session=session,
+            user_id=user.id,
+            source=source,
+            user_prompt=prompt_text,
+            turn_res=turn_res,
+            message_id=assistant_msg.id,
+        )
     await db.commit()
     await db.refresh(assistant_msg)
 
@@ -1038,6 +1525,13 @@ async def fix_monitoring_vulnerabilities(
     runtime = await _workspace_runtime(session.workspace_id, db)
     personalization = await _load_personalization_context(user.id, session.workspace_id, db)
     agent_permissions = await _load_workspace_agent_permissions(session.workspace_id, db)
+    memory_context, geniffy_meta = await _retrieve_session_memory_context(
+        db,
+        query=remediation_prompt,
+        user_id=user.id,
+        workspace_id=session.workspace_id,
+        repo_id=repo_id or session.repo_id,
+    )
     try:
         turn_res = await runtime.run_turn(
             session_id=session_id,
@@ -1049,6 +1543,7 @@ async def fix_monitoring_vulnerabilities(
             repository_source=source,
             personalization=personalization,
             agent_permissions=agent_permissions,
+            memory_context=memory_context,
         )
     except RepositorySourceError as exc:
         # A plain HTTP error reaches the browser with CORS headers; an unhandled one shows up as "cannot connect".
@@ -1089,6 +1584,16 @@ async def fix_monitoring_vulnerabilities(
     )
     session.updated_at = datetime.utcnow()
     db.add(reply_msg)
+    await _enqueue_session_memory_event(
+        db,
+        session=session,
+        user_id=user.id,
+        source=source,
+        user_prompt=remediation_prompt,
+        turn_res=turn_res,
+        message_id=reply_msg.id,
+        is_fix_turn=True,
+    )
     await db.commit()
     await db.refresh(msg)
     await db.refresh(reply_msg)

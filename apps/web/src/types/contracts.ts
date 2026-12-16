@@ -219,8 +219,26 @@ export interface SessionSummary {
   status: string;
   sandbox_id?: string | null;
   pinned_commit_sha?: string | null;
+  parent_session_id?: string | null;
+  parent_session_title?: string | null;
+  handoff_source_id?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface SessionHandoffPreview {
+  done: string;
+  next_steps: string;
+  failed_approaches: string;
+  verified_knowledge: string;
+}
+
+export interface SessionHandoffResponse {
+  session: SessionSummary;
+  geniffy_synced: boolean;
+  handoff_source_id?: string | null;
+  sync_error?: string | null;
+  handoff_preview: SessionHandoffPreview;
 }
 
 export interface ChatDraftPrProposal {
@@ -282,6 +300,28 @@ export interface MessageRecord {
     };
     draft_pr_proposal?: ChatDraftPrProposal;
     monitoring_alert?: MonitoringAlertPayload;
+    geniffy_memory?: {
+      provider_source?: string;
+      scopes_queried?: string[];
+      scopes_degraded?: string[];
+      degraded?: boolean;
+      degraded_reason?: string | null;
+      space_ids?: Record<string, string>;
+      briefing_present?: boolean;
+      briefing_preview?: string;
+      memory_count?: number;
+      failed_attempts_count?: number;
+      verified_fixes_count?: number;
+      handoffs_count?: number;
+      sources?: Array<{
+        id?: string;
+        scope?: string;
+        event_type?: string;
+        verification?: string;
+        title?: string;
+      }>;
+      retrieved_at?: string;
+    };
   }) | null;
   attachments?: MessageAttachment[];
   created_at: string;
@@ -432,6 +472,9 @@ export interface FindingResponse {
   last_seen_at: string;
   github_alert_id?: string | null;
   github_alert_url?: string | null;
+  triage_reason?: string | null;
+  triaged_at?: string | null;
+  triage_memory_source_id?: string | null;
 }
 
 export interface ScanResponse {

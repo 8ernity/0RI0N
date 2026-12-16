@@ -5,6 +5,7 @@ export type SettingsSectionId =
   | "appearance"
   | "notifications"
   | "personalization"
+  | "memory"
   | "shortcuts"
   | "github"
   | "agents"
@@ -78,6 +79,13 @@ export const SETTINGS_CATEGORIES: SettingsCategoryMeta[] = [
     description: "Custom agent instructions, coding conventions, verbosity, reasoning effort, and defaults.",
     group: "Workspace & Experience",
     keywords: ["instructions", "prompt", "style", "python", "typescript", "verbosity", "reasoning", "fallback"],
+  },
+  {
+    id: "memory",
+    label: "Memory & Context",
+    description: "Geniffy persistent semantic memory across user, workspace, and repository scopes.",
+    group: "Workspace & Experience",
+    keywords: ["geniffy", "memory", "context", "sync", "history", "semantic", "export", "retention"],
   },
   {
     id: "shortcuts",
@@ -175,6 +183,10 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
   // Personalization
   { id: "custom-instructions", section: "personalization", title: "Custom Agent Instructions", description: "Personal and workspace coding instructions (bounded as untrusted preferences).", category: "Personalization", keywords: ["instructions", "prompt", "system", "conventions", "style"] },
   { id: "model-personalization", section: "personalization", title: "Verbosity, Reasoning & Default Model", description: "Set coding languages, test-before-change, verbosity, and default model.", category: "Personalization", keywords: ["verbosity", "reasoning", "python", "typescript", "test"] },
+  // Memory & Context
+  { id: "memory-controls", section: "memory", title: "Geniffy Memory Scopes & Retrieval", description: "Configure User, Workspace, and Repository memory toggles, auto-retrieval, auto-save, and retention.", category: "Memory & Context", keywords: ["geniffy", "memory", "user", "workspace", "repository", "auto-retrieve", "retention"] },
+  { id: "memory-sync-dashboard", section: "memory", title: "Memory Synchronization Dashboard", description: "Monitor pending/failed memory events, retry sync, inspect usage, and view activity.", category: "Memory & Context", keywords: ["sync", "outbox", "retry", "status", "usage", "failed"] },
+  { id: "memory-inspector", section: "memory", title: "Inspect, Correct, Export & Delete Memories", description: "Search stored memories, fix entries, export JSON, or wipe memory spaces.", category: "Memory & Context", keywords: ["inspect", "search", "correct", "export", "delete", "forget"] },
   // Shortcuts
   { id: "shortcut-bindings", section: "shortcuts", title: "Keyboard Shortcut Bindings", description: "View and customize shortcuts with conflict detection.", category: "Keyboard Shortcuts", keywords: ["hotkey", "keybinding", "shortcut", "reset", "conflict"] },
   // GitHub

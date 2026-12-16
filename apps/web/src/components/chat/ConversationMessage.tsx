@@ -3,7 +3,10 @@
 import React, { useState } from "react";
 import Image from "next/image";
 import {
+  Brain,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   GitCompare,
   GitPullRequest,
@@ -318,6 +321,85 @@ function MonitoringAlertCard({
   );
 }
 
+function GeniffyMemoryBadge({
+  memory,
+}: {
+  memory: NonNullable<NonNullable<MessageRecord["verification_json"]>["geniffy_memory"]>;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const count = memory.memory_count ?? 0;
+  const degraded = Boolean(memory.degraded);
+  if (!degraded && !memory.briefing_present && count === 0) {
+    return null;
+  }
+
+  return (
+    <div
+      className="mb-2.5 rounded-lg border px-3 py-2 text-[12px]"
+      style={{
+        backgroundColor: "var(--orion-surface)",
+        borderColor: degraded ? "rgba(230, 162, 60, 0.35)" : "rgba(76, 175, 116, 0.32)",
+      }}
+    >
+      <button
+        type="button"
+        onClick={() => setExpanded((prev) => !prev)}
+        className="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <Brain className="h-3.5 w-3.5 shrink-0" style={{ color: degraded ? "#E6A23C" : "#4CAF74" }} />
+          <span className="font-medium truncate" style={{ color: "var(--orion-text)" }}>
+            {degraded
+              ? "Geniffy Semantic Memory Unavailable — running without cross-session history"
+              : `Geniffy Shared Memory (${count} retrieved${memory.briefing_present ? " · briefing loaded" : ""})`}
+          </span>
+        </div>
+        <span className="shrink-0 inline-flex items-center gap-1 text-[11px]" style={{ color: "var(--orion-text-secondary)" }}>
+          <span>Source: Geniffy</span>
+          {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="mt-2 space-y-1.5 pt-2 border-t border-white/5 text-[11.5px]" style={{ color: "var(--orion-text-secondary)" }}>
+          {degraded ? (
+            <div>{memory.degraded_reason || "Geniffy could not be reached for this turn."}</div>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-2">
+                <span>Scopes: {(memory.scopes_queried || []).join(", ") || "repository"}</span>
+                {Boolean(memory.failed_attempts_count) && (
+                  <span className="text-amber-300">Failed approaches noted: {memory.failed_attempts_count}</span>
+                )}
+                {Boolean(memory.verified_fixes_count) && (
+                  <span className="text-emerald-400">Verified fixes: {memory.verified_fixes_count}</span>
+                )}
+                {Boolean(memory.handoffs_count) && (
+                  <span>Handoffs: {memory.handoffs_count}</span>
+                )}
+              </div>
+              {memory.briefing_preview && (
+                <div className="rounded px-2.5 py-1.5 whitespace-pre-wrap" style={{ backgroundColor: "var(--orion-bg)" }}>
+                  {memory.briefing_preview}
+                </div>
+              )}
+              {memory.sources && memory.sources.length > 0 && (
+                <ul className="space-y-1">
+                  {memory.sources.map((src, idx) => (
+                    <li key={`${src.id || idx}`} className="truncate font-mono text-[11px]">
+                      • [{src.scope || "repository"} · {src.event_type || "memory"} · {src.verification || "historical"}] {src.title}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function ConversationMessage({
   message,
   timestampFormat = "relative",
@@ -382,6 +464,9 @@ export function ConversationMessage({
         </div>
 
         <AgentSteps message={message} onShowDiff={onShowDiff} />
+        {message.verification_json?.geniffy_memory && (
+          <GeniffyMemoryBadge memory={message.verification_json.geniffy_memory} />
+        )}
         <MarkdownView content={message.content} />
         {message.verification_json?.monitoring_alert && (
           <MonitoringAlertCard

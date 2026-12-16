@@ -34,7 +34,13 @@ import {
 
 export default function IntegrationsPage() {
   const router = useRouter();
-  const { user: authUser, isConfigured: isSupabaseConfigured, openAuthModal, signOut: authSignOut } = useAuth();
+  const {
+    user: authUser,
+    loading: authLoading,
+    isConfigured: isSupabaseConfigured,
+    openAuthModal,
+    signOut: authSignOut,
+  } = useAuth();
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [repos, setRepos] = useState<RepositoryAutomation[]>([]);
@@ -55,22 +61,32 @@ export default function IntegrationsPage() {
   const loadData = async () => {
     try {
       setLoading(true);
-      const [provs, repoList, ghHealth, conns, installs, me] = await Promise.all([
-        api.listProviders().catch(() => []),
-        api.listAutomationRepositories().catch(() => []),
-        api.getGithubHealth().catch((e) => ({
+      // Kick off remote GitHub verification independently so slow external GitHub API calls
+      // never block AI providers, connections, or workspace selectors from rendering.
+      void api
+        .getGithubHealth()
+        .catch((e) => ({
           status: "error",
           auth_type: "none",
-          homepage_url: "", callback_url: "", setup_url: "", webhook_url: "",
-          message: (e instanceof Error ? e.message : "Failed to inspect GitHub health"),
-        })),
+          homepage_url: "",
+          callback_url: "",
+          setup_url: "",
+          webhook_url: "",
+          message: e instanceof Error ? e.message : "Failed to inspect GitHub health",
+        }))
+        .then((ghHealth) => {
+          setGithubHealth(ghHealth);
+        });
+
+      const [provs, repoList, conns, installs, me] = await Promise.all([
+        api.listProviders().catch(() => []),
+        api.listAutomationRepositories().catch(() => []),
         api.listGitHubConnections().catch(() => []),
         api.listGitHubInstallations().catch(() => []),
         api.getCurrentUser().catch(() => null),
       ]);
       setProviders(provs);
       setRepos(repoList);
-      setGithubHealth(ghHealth);
       setConnections(conns);
       setInstallations(installs);
       const effectiveUser = me || authUser;
@@ -291,12 +307,13 @@ export default function IntegrationsPage() {
   };
 
   useEffect(() => {
+    if (authLoading) return;
     const timer = window.setTimeout(() => {
       void loadData();
     }, 0);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authLoading, authUser?.id]);
 
   return (
     <div

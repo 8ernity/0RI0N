@@ -43,12 +43,28 @@ async def github_app_health(
     from orion_worker.github_broker import generate_github_app_jwt
 
     try:
+        connection = await db.scalar(
+            select(GitHubAccountConnection).where(
+                GitHubAccountConnection.user_id == user.id,
+                GitHubAccountConnection.revoked_at.is_(None),
+            )
+        )
+        token = decrypt_token(connection.access_token_encrypted) if (connection and connection.access_token_encrypted) else None
         jwt_token = generate_github_app_jwt(str(settings.github_app_id), read_app_private_key(settings))
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            app_response = await client.get(
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            app_task = client.get(
                 "https://api.github.com/app",
                 headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {jwt_token}"},
             )
+            if token:
+                app_response, identity = await asyncio.gather(
+                    app_task,
+                    client.get("https://api.github.com/user", headers={"Authorization": f"Bearer {token}"}),
+                )
+            else:
+                app_response = await app_task
+                identity = None
+
             if app_response.status_code != 200:
                 health.status = "error"
                 health.message = f"GitHub rejected App authentication (HTTP {app_response.status_code})."
@@ -74,17 +90,7 @@ async def github_app_health(
                         health.diagnostics.append(
                             f"The GitHub App needs {permission}:write for the enabled repair workflow."
                         )
-            connection = await db.scalar(
-                select(GitHubAccountConnection).where(
-                    GitHubAccountConnection.user_id == user.id,
-                    GitHubAccountConnection.revoked_at.is_(None),
-                )
-            )
-            if connection and connection.access_token_encrypted:
-                token = decrypt_token(connection.access_token_encrypted)
-                identity = await client.get(
-                    "https://api.github.com/user", headers={"Authorization": f"Bearer {token}"}
-                )
+            if identity is not None:
                 health.account_connected = (
                     identity.status_code == 200 and identity.json().get("id") == user.github_user_id
                 )

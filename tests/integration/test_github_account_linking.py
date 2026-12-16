@@ -7,6 +7,7 @@ from uuid import uuid4
 import pytest
 from httpx import ASGITransport, AsyncClient
 from orion_api.db.models import (
+    AuditEvent,
     GitHubAccountConnection,
     Installation,
     Repository,
@@ -17,7 +18,7 @@ from orion_api.db.models import (
 from orion_api.db.session import get_db
 from orion_api.main import create_app
 from orion_contracts.models import UserRole
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -218,3 +219,98 @@ async def test_repo_enrollment_and_automation_consent(test_session: AsyncSession
         await test_session.refresh(repo)
         assert repo.enable_monitoring is True
         assert repo.enable_draft_pr is True
+
+
+@pytest.mark.asyncio
+async def test_installation_callback_binds_with_foreign_keys_enabled(
+    test_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL/FK-enforced DBs must accept installation & sync AuditEvents (repo_id=None, not '')."""
+    from orion_api.auth.crypto import encrypt_token
+
+    await test_session.execute(text("PRAGMA foreign_keys=ON"))
+
+    user_id = str(uuid4())
+    ws_id = str(uuid4())
+    user = User(id=user_id, github_user_id=24680, display_name="FK Owner")
+    ws = Workspace(id=ws_id, name="FK Workspace")
+    member = WorkspaceMember(user_id=user_id, workspace_id=ws_id, role=UserRole.OWNER.value)
+    conn = GitHubAccountConnection(
+        id=str(uuid4()),
+        user_id=user_id,
+        github_user_id=24680,
+        github_username="fk-owner",
+        access_token_encrypted=encrypt_token("ghu_test_token"),
+        scope="repo",
+    )
+    test_session.add_all([user, ws])
+    await test_session.flush()
+    test_session.add_all([member, conn])
+    await test_session.commit()
+
+    async def fake_fetch_installation(user_token: str, installation_id: int) -> dict[str, object]:
+        return {
+            "user_login": "fk-owner",
+            "github_user_id": 24680,
+            "installation": {
+                "id": installation_id,
+                "account": {"login": "fk-owner", "type": "User"},
+                "permissions": {"contents": "read", "actions": "read"},
+            },
+            "repositories": [{"id": 55501}],
+        }
+
+    class FakeBroker:
+        def __init__(self, installation_id: int) -> None:
+            self.installation_id = installation_id
+
+        async def authenticate_as_installation(self, installation_id: int) -> None:
+            return None
+
+        async def list_repositories(self) -> list[dict[str, object]]:
+            return [{"id": 55501, "full_name": "fk-owner/app", "default_branch": "main", "private": False}]
+
+    monkeypatch.setattr(
+        "orion_api.routes.github_auth._fetch_installation_with_user_token",
+        fake_fetch_installation,
+    )
+    monkeypatch.setattr("orion_worker.github_broker.RealGitHubBroker", FakeBroker)
+
+    app = create_app()
+
+    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+        yield test_session
+
+    app.dependency_overrides[get_db] = override_get_db
+    transport = ASGITransport(app=app)
+
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        login_res = await client.post(
+            "/auth/login/dev",
+            json={"github_user_id": 24680, "display_name": "FK Owner", "workspace_name": "FK Workspace"},
+        )
+        assert login_res.status_code == 200
+        client.cookies.update(login_res.cookies)
+        client.headers["X-CSRF-Token"] = login_res.json()["csrf_token"]
+
+        start_res = await client.post(
+            "/api/v1/github/installations/start",
+            json={"workspace_id": ws_id, "desktop": False},
+        )
+        assert start_res.status_code == 200, start_res.text
+        state = start_res.json()["state"]
+
+        cb_res = await client.get(
+            "/api/v1/github/installations/callback",
+            params={"installation_id": 778899, "state": state, "setup_action": "install"},
+        )
+        assert cb_res.status_code == 200, cb_res.text
+        assert cb_res.json()["status"] == "bound"
+
+    inst = await test_session.scalar(select(Installation).where(Installation.github_installation_id == 778899))
+    assert inst is not None and inst.active is True
+    audits = (
+        await test_session.scalars(select(AuditEvent).where(AuditEvent.workspace_id == ws_id))
+    ).all()
+    assert {a.action for a in audits} >= {"github.installation_bound", "github.repositories_synced"}
+    assert all(a.repo_id is None for a in audits)

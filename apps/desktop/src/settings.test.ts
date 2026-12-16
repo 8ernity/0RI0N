@@ -22,11 +22,12 @@ describe("ORION Settings Engine & Routing", () => {
     expect(parseDesktopRoute("/")).toMatchObject({ name: "dashboard" });
   });
 
-  it("exposes all 16 unique settings categories and searchable entries", () => {
-    expect(SETTINGS_CATEGORIES.length).toBe(16);
+  it("exposes all 17 unique settings categories and searchable entries", () => {
+    expect(SETTINGS_CATEGORIES.length).toBe(17);
     const ids = new Set(SETTINGS_CATEGORIES.map((c) => c.id));
-    expect(ids.size).toBe(16);
+    expect(ids.size).toBe(17);
     expect(isValidSectionId("appearance")).toBe(true);
+    expect(isValidSectionId("memory")).toBe(true);
     expect(isValidSectionId("nonexistent")).toBe(false);
     expect(SETTINGS_SEARCH_INDEX.length).toBeGreaterThanOrEqual(25);
   });

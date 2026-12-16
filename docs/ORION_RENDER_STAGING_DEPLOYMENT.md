@@ -67,7 +67,16 @@ GITHUB_WEBHOOK_SECRET=<GENERATE_WEBHOOK_SECRET>
 ENABLE_GITHUB_WRITE_ACTIONS=false
 ENABLE_SANDBOX_EXECUTION=false
 SANDBOX_ADAPTER=local_isolated
+
+# Geniffy Persistent Memory (Backend API + Celery Worker only; keep false in Production until Staging verified)
+GENIFFY_ENABLED=true
+GENIFFY_API_KEY=<STAGING_GENIFFY_API_KEY>
+GENIFFY_ENVIRONMENT=staging
+GENIFFY_REQUEST_TIMEOUT_SECONDS=15
+GENIFFY_MAX_RETRIES=5
 ```
+
+Note for Production: keep `GENIFFY_ENABLED=false` and `GENIFFY_ENVIRONMENT=production` with an independent `<PRODUCTION_GENIFFY_API_KEY>` until all staging acceptance checks pass. Never expose `GENIFFY_API_KEY` in `orion-web` or Tauri desktop builds.
 
 ### Web Frontend (`orion-web`)
 

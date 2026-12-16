@@ -17,32 +17,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def load_workspace_provider_credentials(
-    db: AsyncSession,
-    workspace_id: str,
+def decrypt_provider_credential_rows(
+    rows: list[ProviderCredential],
+    workspace_id: str = "",
 ) -> list[WorkspaceProviderCredential]:
-    """Returns decrypted credentials belonging exclusively to ``workspace_id``.
-
-    A credential row with ``workspace_id IS NULL`` is deliberately ignored for
-    tenant execution: it is a legacy/global row and must not leak into a tenant.
-    """
-    stmt = select(ProviderCredential).where(
-        ProviderCredential.workspace_id == str(workspace_id),
-        ProviderCredential.is_active.is_(True),
-    )
+    """Decrypts active ``ProviderCredential`` ORM rows into runtime credentials."""
     from orion_orchestrator.providers.catalog import get_provider_spec
     from orion_orchestrator.providers.scoped import WorkspaceProviderCredential
 
-    result = await db.execute(stmt)
     credentials: list[WorkspaceProviderCredential] = []
-    for row in result.scalars().all():
+    for row in rows:
+        if not row.is_active or row.workspace_id is None:
+            continue
         try:
             api_key = decrypt_token(row.encrypted_key)
         except Exception as exc:  # noqa: BLE001 - a broken row must not leak
             logger.error(
                 "Could not decrypt provider credential %s for workspace %s: %s",
                 row.id,
-                workspace_id,
+                workspace_id or row.workspace_id,
                 type(exc).__name__,
             )
             continue
@@ -62,3 +55,20 @@ async def load_workspace_provider_credentials(
             )
         )
     return credentials
+
+
+async def load_workspace_provider_credentials(
+    db: AsyncSession,
+    workspace_id: str,
+) -> list[WorkspaceProviderCredential]:
+    """Returns decrypted credentials belonging exclusively to ``workspace_id``.
+
+    A credential row with ``workspace_id IS NULL`` is deliberately ignored for
+    tenant execution: it is a legacy/global row and must not leak into a tenant.
+    """
+    stmt = select(ProviderCredential).where(
+        ProviderCredential.workspace_id == str(workspace_id),
+        ProviderCredential.is_active.is_(True),
+    )
+    result = await db.execute(stmt)
+    return decrypt_provider_credential_rows(list(result.scalars().all()), workspace_id)

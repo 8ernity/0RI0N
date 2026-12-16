@@ -1,471 +1,263 @@
+<p align="center">
+  <img src="https://www.buildathon.studio1hq.com/brand-kit/readme-banner.jpg" alt="Buildathon 2026 by Studio1" width="100%" />
+</p>
+
 <div align="center">
   <br />
   <p>
-    <img src="apps/web/public/logo.png" alt="ORION Logo" height="77" />
+    <img src="apps/web/public/logo.png" alt="ORION Logo" height="72" />
     &nbsp;&nbsp;
-    <img src="docs/assets/orion-text-logo.png" alt="ORION" height="68" />
+    <img src="docs/assets/orion-text-logo.png" alt="ORION" height="62" />
   </p>
+</div>
 
-  <h2>Orchestrated Repository Intelligence &amp; Operations Network</h2>
+<h1 align="center">ORION</h1>
 
-  <p>
-    <strong>The autonomous AI software engineering control plane for repositories, CI repair, and security audits.</strong>
-  </p>
-  <p>
-    Run Google Gemini, OpenRouter, DeepSeek, Mistral, Cohere, or Azure OpenAI across isolated sandboxes, continuous SAST/SCA scans, and verified Draft PRs.
-  </p>
+<p align="center">
+  Autonomous AI engineering control plane with persistent shared repository memory, self-healing CI/security repair playbooks, and approval-gated Draft PRs for engineering teams.
+</p>
 
-  <p>
-    <a href="https://github.com/8ernity/ORION/releases/latest/download/ORION-Setup-x64.exe"><img src="https://img.shields.io/badge/Windows-Installer-95FF14?style=for-the-badge&logo=windows&logoColor=black" alt="Download for Windows" /></a>
-    <a href="https://orion-8ernity.onrender.com"><img src="https://img.shields.io/badge/Web%20App-orion--8ernity.onrender.com-14F5D0?style=for-the-badge" alt="Use ORION in Web" /></a>
-    <a href="https://nextjs.org"><img src="https://img.shields.io/badge/Next.js%2016-black?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js 16" /></a>
-    <a href="https://fastapi.tiangolo.com"><img src="https://img.shields.io/badge/FastAPI%200.115-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI" /></a>
-    <a href="#"><img src="https://img.shields.io/badge/Tests-350%20Passed-44CC11?style=for-the-badge&logo=pytest&logoColor=white" alt="Tests 350 Passed" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge" alt="License MIT" /></a>
-  </p>
+<p align="center">
+  <img src="https://img.shields.io/badge/Buildathon-2026-2f8cff?style=flat-square" alt="Buildathon 2026" />
+  <img src="https://img.shields.io/badge/Problem%20statement-PS--05-f26a1b?style=flat-square" alt="Problem statement PS-05" />
+  <img src="https://img.shields.io/badge/Memory-Geniffy-17b26a?style=flat-square" alt="Built with Geniffy" />
+  <a href="https://orion-8ernity.onrender.com"><img src="https://img.shields.io/badge/Web%20App-orion--8ernity.onrender.com-14F5D0?style=flat-square" alt="Live Web App" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow?style=flat-square" alt="License MIT" /></a>
+</p>
 
-  <p>
-    <a href="#quickstart--setup">Quickstart</a> |
-    <a href="https://orion-8ernity.onrender.com">Use in Web</a> |
-    <a href="https://github.com/8ernity/ORION/releases/latest/download/ORION-Setup-x64.exe">Windows .exe</a> |
-    <a href="#operator-surfaces">Surfaces</a> |
-    <a href="#system-architecture">Architecture</a> |
-    <a href="#security--containment-boundaries">Security</a> |
-    <a href="#multi-provider-ai-inference-gateway">AI Gateway</a> |
-    <a href="#core-documentation">Docs</a>
-  </p>
+<p align="center">
+  <a href="#demo">Demo</a> ·
+  <a href="#the-problem">Problem</a> ·
+  <a href="#what-we-built">What we built</a> ·
+  <a href="#how-geniffy-is-used">Geniffy</a> ·
+  <a href="#impact">Impact</a> ·
+  <a href="#how-it-works">Architecture</a> ·
+  <a href="#run-it-locally">Run it</a> ·
+  <a href="#team">Team</a>
+</p>
 
-  <br />
-  <img src="docs/assets/orion-dashboard.png" alt="ORION Dashboard" width="900" />
+<div align="center">
+  <img src="docs/assets/orion-dashboard.png" alt="ORION Engineering Workspace" width="900" />
 </div>
 
 ---
 
 > [!IMPORTANT]
 > **Autonomous Execution Boundaries & Safety Commitments:**
-> - **Code-Enforced Policies:** Guardrails and safety rules are strictly enforced in Python application code, never delegated to probabilistic LLM prompts.
-> - **Read-Only by Default:** ORION opens draft Pull Requests only after independent test verification. Autonomous merging, production deployments, and secret exports are **strictly disabled in V1**.
-> - **Zero Ambient Secrets:** Execution sandboxes run in hardened, unprivileged isolation with all cloud API keys and credentials stripped from the environment.
-> - **Untrusted Repository Content:** Issues, commit messages, PR reviews, and third-party files are treated as untrusted inputs and cannot override ORION system policies.
-
-> [!NOTE]
-> **Status:** Hardened Development Preview (Version `0.2.0`). All 350 backend unit and integration tests passing, strict Mypy (102 source files clean), Ruff lint clean, ESLint clean, and Next.js 16.4.5 Turbopack production build verified across all 14 routes.
+> - **Code-Enforced Policies:** Guardrails, risk classes (`R0`–`R4`), and authorization checks are enforced in Python control-plane code—never left to probabilistic prompts.
+> - **Read-Only & Draft PR Only:** ORION never pushes directly to `main`, never auto-merges, and creates Draft PRs only after test/scanner verification passes or human approval is confirmed.
+> - **PostgreSQL Remains Authoritative:** Neon/PostgreSQL holds users, workspaces, RBAC, sessions, tasks, and outbox sync state; **Geniffy** powers cross-session long-term semantic memory, Skills, and Timeline state.
+> - **Untrusted Memory Boundary:** Retrieved Geniffy memories and matched skills are sanitized and wrapped inside `[UNTRUSTED PAST CONTEXT]` delimiters so historical data cannot override system security rules.
 
 ---
 
-## Overview
+## Demo
 
-**ORION** (*Orchestrated Repository Intelligence & Operations Network*) is an enterprise-grade autonomous software engineering control plane. It connects GitHub repositories, developer identity, multi-provider LLM reasoning, sandboxed execution, and human approval gates into a unified, self-healing developer workflow.
-
-### The Product Promise
-
-```mermaid
-flowchart TD
-    classDef connect fill:#0F172A,stroke:#38BDF8,stroke-width:2px,color:#F8FAFC
-    classDef detect fill:#1E1B4B,stroke:#818CF8,stroke-width:2px,color:#F8FAFC
-    classDef plan fill:#2E1065,stroke:#C084FC,stroke-width:2px,color:#F8FAFC
-    classDef sandbox fill:#064E3B,stroke:#34D399,stroke-width:2px,color:#F8FAFC
-    classDef verify fill:#701A75,stroke:#F472B6,stroke-width:2px,color:#F8FAFC
-    classDef deliver fill:#065F46,stroke:#10B981,stroke-width:2px,color:#F8FAFC
-    classDef blocked fill:#450A0A,stroke:#F87171,stroke-width:2px,color:#FEF2F2
-    classDef decision fill:#3B1B04,stroke:#FBBF24,stroke-width:2px,color:#FEF3C7
-
-    subgraph PROMISE ["⚡ ORION END-TO-END AUTONOMOUS LIFECYCLE"]
-        A["🔌 <b>1. Connect Repository</b><br/>One-time GitHub App installation with read-only scopes"]:::connect
-        --> B["📡 <b>2. Detect Eligible Event</b><br/>Failed CI workflow · New issue · Security advisory"]:::detect
-        --> C["🧠 <b>3. Formulate Plan & Budget</b><br/>Multi-provider reasoning with strict tool & cost caps"]:::plan
-        --> D["🛡️ <b>4. Isolated Sandbox Execution</b><br/>Ephemeral container with sterile environment & path containment"]:::sandbox
-        --> E{"🧪 <b>5. Independent Verification Gate</b><br/>Run repository tests, linters, and typecheckers"}:::decision
-
-        E -->|✅ All Tests Green| F["🚀 <b>6. Submit Verified Draft PR</b><br/>Signed commit with reproducible test evidence trail"]:::deliver
-        E -->|❌ Verification Failed| G["🔁 <b>Iterative Self-Healing Loop</b><br/>Re-plan and retry inside sandbox (max 3 cycles)"]:::verify
-        G -->|Retry Fix| D
-        G -->|Cycles Exhausted| H["🛑 <b>Report Blocked with Evidence</b><br/>Document failing diagnostics without committing bad code"]:::blocked
-    end
-```
+| | |
+| --- | --- |
+| Video (3 minutes) | `<add-3-minute-demo-video-link>` |
+| Live app | [orion-8ernity.onrender.com](https://orion-8ernity.onrender.com) · Windows Desktop via `start-desktop.bat` |
+| Slides (PDF) | `<add-slides-pdf-link>` (see [docs/BUILDATHON_DEMO.md](docs/BUILDATHON_DEMO.md)) |
+| Problem statement | **PS-05 · Shared Memory for Coding Agents** ([all statements](https://www.buildathon.studio1hq.com/problem-statements)) |
 
 ---
 
-## Key Features
+## The problem
 
-| Capability | Engineering Implementation |
-|---|---|
-| **Autonomous CI Repair** | Ingests `workflow_run.completed` webhooks, extracts failed step logs, reproduces errors inside an isolated sandbox, generates verified patches, and opens a draft PR. |
-| **Multi-Provider AI Gateway** | Native, streaming model router across **Google Gemini**, **Groq**, **OpenRouter**, **Cloudflare Workers AI**, **Anthropic**, **OpenAI**, **DeepSeek**, **Cerebras**, and local **Ollama** with bounded latency failover and rate-limit cooldowns. |
-| **Deterministic Policy Broker** | Server-side authorization categorizing operations into Risk Classes (R0–R4). Path traversal protection, command allowlists, and immutable approval tickets. |
-| **Hardened Sandboxing** | Ephemeral, isolated execution environments (Local Isolated Subprocess & Hardened Docker Container) with strict directory containment and complete credential stripping. |
-| **Transactional Outbox Engine** | Idempotent webhook delivery with HMAC SHA-256 signatures, deduplication, retry backoff with exponential jitter, and stale-claim recovery. |
-| **Interactive Developer Console** | Next.js 16 App Router interface featuring dark-mode `#111113` aesthetics, multi-turn pairing sessions, live Git diffs, interactive file trees, and SSE mission control. |
-| **Enterprise Identity & RBAC** | Hybrid authentication supporting Supabase OAuth (Google & GitHub), secure HTTP-only cookie sessions, dual-token CSRF protection, and multi-tenant workspace isolation. |
+Autonomous coding agents and engineering assistants suffer from session amnesia: every time a developer opens a new conversation, switches AI providers (Gemini, OpenAI, Anthropic, OpenRouter, Groq, DeepSeek), moves between Web and Desktop clients, or triggers an autonomous CI/security repair worker, all hard-won context disappears. Agents end up re-scanning the same false positives, repeating failed fixes that already broke tests yesterday, losing track of open follow-ups, and burning extra tokens re-investigating codebase architecture from scratch.
 
 ---
 
-## Operator Surfaces
+## What we built
 
-The ORION web application provides specialized interfaces for engineering teams and operators:
+**ORION** (*Orchestrated Repository Intelligence & Operations Network*) is a Web + Tauri 2 Desktop engineering platform backed by FastAPI, PostgreSQL (Neon), Redis/Celery, isolated execution sandboxes, and GitHub App integration—powered by **Geniffy (`geniffy==0.8.0`)** as its persistent, team-shared engineering memory layer.
 
-```
-apps/web/src/app/
-├── page.tsx                 # Interactive Workspace: AI chat, pairing, file explorer, live terminal
-├── repositories/            # Repository governance: automation toggles, allowed branches/workflows
-├── ci-monitor/              # CI health matrix: live workflow runs, failure diagnosis, one-click repair
-├── mission-control/         # Real-time execution monitor: SSE streaming, step logs, tool telemetry
-├── integrations/            # GitHub App installations: OAuth connections, repo synchronization
-└── security/                # Policy inspector: active guardrails, risk class auditing, secret status
-```
+With ORION + Geniffy, developers and autonomous agents can:
+1. **Collaborate across fresh sessions with zero context loss:** Start a task on any AI provider, save verified fixes, failed approaches, architectural decisions, and **Continue Fresh** structured handoffs into Geniffy, then resume seamlessly in a clean session with **Geniffy Shared Memory** provenance badges.
+2. **Self-improve via a Geniffy Skills Playbook Loop:** Reproduce CI failures or scanner vulnerabilities, match proven repository repair skills (`space.skills.match`), verify candidate edits with real test/scanner checks, report `helped=True/False` (`space.skills.outcome`), and retire failing skills—turning one verified fix into repeatable team muscle memory.
+3. **Track open engineering state & security triage cleanly:** Automatically surface **Due / Active Now**, **Open Intentions** (auto-closed to `"done"` when verified fixes pass), **Learned Lessons**, and **Episodes** via Geniffy Timeline & State, plus persist `[Known False Positive]` / `[Verified Security Fix]` triage decisions to silence noisy security alerts.
 
-| Route | Primary Purpose | Capabilities |
+### Operator Surfaces
+
+| Surface | Route / Location | Capabilities |
 |---|---|---|
-| `/` | **Interactive Pairing Workspace** | Live multi-turn AI pairing, workspace file navigation, Monaco/Diff inspection, in-sandbox command execution, and prompt composer. |
-| `/repositories` | **Repository Automation Governance** | Per-repository repair consent, branch permissions, workflow filters, runtime/cost caps, and emergency automation killswitch. |
-| `/ci-monitor` | **Autonomous CI/CD Monitor** | Real-time GitHub Actions workflow observability, error pattern clustering, automated diagnosis summaries, and targeted repair dispatches. |
-| `/mission-control` | **Task Mission Control** | Live Server-Sent Events (SSE) stream of active worker graphs, tool call telemetry, checkpoint replay, and step-by-step audit logs. |
-| `/integrations` | **GitHub App & Provider Management** | App installation wizard, fine-grained repository permissions, AI provider API key configuration, and token health checks. |
-| `/pull-requests` | **Draft PR Approval Queue** | Review proposed draft PRs and sensitive tool calls, inspect the exact diff, then approve or reject. |
-| `/security` | **Policy & Guardrail Auditor** | Review workspace security profiles, audit path-containment rules, verify sandbox isolation boundaries, and inspect security scan reports. |
+| **Interactive Workspace** | `/` | Multi-turn AI chat across providers, **↗ Continue Fresh** one-click Geniffy handoff divider (`Continued from ...`), file tree inspection, live diffs, and Draft PR approval cards. |
+| **Security & Monitoring** | `/security` | Continuous SAST/SCA/secret/workflow scanning, scheduled daily monitoring alerts in chat, and Geniffy-backed false-positive / verified-fix triage. |
+| **CI Monitor** | `/ci-monitor` | Failing GitHub Actions workflow diagnosis, sandbox reproduction, and automated Skill-assisted repair dispatches. |
+| **Mission Control & PRs** | `/mission-control`, `/pull-requests` | Live worker execution telemetry, Draft PR diffs, and human approval gates. |
+| **Memory & Context Settings** | `/settings` | Compact collapsible dashboard for isolated scopes (`User`, `Workspace`, `Repository`), Briefing Inspector, Semantic Ask (`sdk.ask`), **Timeline & Engineering State**, **Repair Playbook Skills** (`Helped`/`Didn't Help`/`Retire`/`Restore`), Export/Forget Space, and live Cross-Agent Demo runner. |
 
 ---
 
-## Autonomous Workflows
+## How Geniffy is used
 
-ORION operates four primary autonomous pipelines driven by ORION's own orchestration engine:
+ORION cleanly separates concerns: **PostgreSQL** owns auth, RBAC, sessions, and transactional outbox durability, while **Geniffy** (`services/memory/src/orion_memory/`) owns semantic retrieval, Skills playbooks, Timeline state, and cross-session continuity.
+
+| Step | What happens | Code |
+| --- | --- | --- |
+| **Save** | Sanitizes secrets (`ghp_`, DB URLs, private keys), classifies outcomes (`repair.verified`, `repair.failed`, `ci.failure.resolved`, `security.finding.resolved`, `session.handoff`, `finding.false_positive`), and queues a PostgreSQL transactional outbox event pushed asynchronously by Celery to Geniffy (`memories.add` + `sources.wait`). | [services/memory/src/orion_memory/](services/memory/src/orion_memory/), [services/api/src/orion_api/services/memory_store.py](services/api/src/orion_api/services/memory_store.py), [services/worker/src/orion_worker/tasks.py](services/worker/src/orion_worker/tasks.py) |
+| **Return** | Users or autonomous pipelines return in a brand-new chat (`Continue Fresh` with zero copied PostgreSQL messages), switch inference providers, switch Web ↔ Desktop, or launch a background CI/finding repair worker—or another coding agent connects via Geniffy's official MCP server (`https://api.geniffy.com/mcp`). | [services/api/src/orion_api/routes/sessions.py](services/api/src/orion_api/routes/sessions.py), [docs/GENIFFY_MCP_SETUP.md](docs/GENIFFY_MCP_SETUP.md) |
+| **Retrieve** | Before reasoning, ORION verifies current workspace/repo RBAC and retrieves `briefing()`, `context_full()`, `search()`, Timeline state (`now()`, `lessons()`, open `intentions()`), and matching repair playbooks (`skills.match()`), stripping prompt-injection patterns and wrapping context in untrusted delimiters. | [services/memory/src/orion_memory/client.py](services/memory/src/orion_memory/client.py), [services/memory/src/orion_memory/retrieval.py](services/memory/src/orion_memory/retrieval.py), [services/orchestrator/src/orion_orchestrator/agent_runtime.py](services/orchestrator/src/orion_orchestrator/agent_runtime.py) |
+| **Continue** | Agents avoid past failed fixes, reuse verified playbook steps in [ci_repair.py](services/orchestrator/src/orion_orchestrator/workflows/ci_repair.py) and [finding_repair.py](services/orchestrator/src/orion_orchestrator/workflows/finding_repair.py), report `skills.outcome(helped=True/False)` after verification, auto-close resolved open `intentions`, and suppress triaged false positives. | [services/orchestrator/src/orion_orchestrator/engine.py](services/orchestrator/src/orion_orchestrator/engine.py), [services/api/src/orion_api/routes/memory.py](services/api/src/orion_api/routes/memory.py), [MemorySettings.tsx](apps/web/src/components/settings/pages/MemorySettings.tsx) |
+
+- **Spaces:** Server-generated, RBAC-isolated Geniffy spaces derived strictly from internal database IDs (`<env>_user_<id>`, `<env>_workspace_<id>`, and `<env>_repository_<id>`). Client-supplied space IDs are never trusted, and revoking workspace/repo access immediately blocks retrieval.
+- **Data:** Outbound payloads pass through [sanitization.py](services/memory/src/orion_memory/sanitization.py) before entering PostgreSQL or Geniffy (redacting credentials and blocking full source dumps). Every scope supports full **Export JSON**, per-item **Correct / Delete**, and explicit typed confirmation for **Forget Scope** (`sdk.forget_space`).
+
+---
+
+## Impact
+
+Measured impact from the reproducible ORION + Geniffy benchmark (`uv run python scripts/benchmark_geniffy_memory.py --live` against hosted `api.geniffy.com`):
+
+| Metric | Memory Disabled (Baseline) | Live Geniffy Memory Enabled | Improvement |
+| --- | --- | --- | --- |
+| **Repeated Failed Attempts** | `1` repeated failure | `0` repeated failures | Resolved on Attempt 1 |
+| **Agent Tool Calls** | `5` tool calls | `3` tool calls | **-40% tool calls** |
+| **Output Token Consumption** | `420` output tokens | `210` output tokens | **-50% output tokens** |
+| **Live Context Retrieved** | `0` historical memories | `8` memories + `briefing()` loaded | Immediate cross-session continuity |
+
+Beyond token & tool savings:
+- **Verified Repair Feedback Loop:** Skills matched on CI failures or security findings are only rewarded (`helped=True`) when real sandbox verification passes, preventing broken advice from resurfacing.
+- **Zero-Noise Security Triage & Self-Closing Intentions:** Marking a scanner finding as a false positive persists across future continuous scans, and verified repairs automatically close matching open intentions.
+- **Fail-Open Reliability:** Circuit breaking (`_CircuitBreaker`) and non-blocking Celery outbox sync guarantee Geniffy outages never stall agent execution or lose PostgreSQL task state.
+
+---
+
+## How it works
 
 ```mermaid
 flowchart TD
-    classDef intake fill:#0F172A,stroke:#38BDF8,stroke-width:2px,color:#F8FAFC
-    classDef triage fill:#1E1B4B,stroke:#818CF8,stroke-width:2px,color:#F8FAFC
-    classDef exec fill:#064E3B,stroke:#34D399,stroke-width:2px,color:#F8FAFC
-    classDef verify fill:#701A75,stroke:#F472B6,stroke-width:2px,color:#F8FAFC
-    classDef deliver fill:#065F46,stroke:#10B981,stroke-width:2px,color:#F8FAFC
-    classDef gate fill:#3B1B04,stroke:#FBBF24,stroke-width:2px,color:#FEF3C7
-    classDef blocked fill:#450A0A,stroke:#F87171,stroke-width:2px,color:#FEF2F2
-
-    subgraph INTAKE ["1. Intake & Detection"]
-        WH["GitHub Webhook Event"]:::intake --> DEC["Deduplication & HMAC Verification"]:::intake
-        DEC --> OUTBOX["Transactional Outbox Queue"]:::intake
-    end
-
-    subgraph TRIAGE ["2. Triage & Planning"]
-        OUTBOX --> ROUTER{"Workflow Router"}:::gate
-        ROUTER -->|workflow_run.completed| CIR["CI Repair Pipeline"]:::triage
-        ROUTER -->|issues.opened| I2P["Issue-to-PR Pipeline"]:::triage
-        ROUTER -->|pull_request.opened| PRR["PR Review Pipeline"]:::triage
-        ROUTER -->|security_advisory| DEP["Dependency Remediation"]:::triage
-    end
-
-    subgraph EXECUTION ["3. Sandboxed Execution"]
-        CIR --> SB["Ephemeral Sandbox Setup"]:::exec
-        I2P --> SB
-        PRR --> SB
-        DEP --> SB
-        SB --> LLM["Multi-Model Reasoning Loop"]:::exec
-        LLM --> POLICY{"Policy Broker Gate"}:::gate
-        POLICY -->|Allow| EXEC["Execute Tool (Patch/Linter/Test)"]:::exec
-        POLICY -->|Requires Approval| APP["Human Approval Ticket"]:::gate
-        POLICY -->|Deny| REJ["Abort Operation"]:::blocked
-        EXEC --> LLM
-    end
-
-    subgraph VERIFICATION ["4. Independent Verification"]
-        LLM --> VERIFY{"Independent Verification Gate"}:::gate
-        VERIFY -->|Run Tests: Green| GIT["Git Broker: Commit & Push"]:::deliver
-        VERIFY -->|Run Tests: Red| REPAIR{"Repair Cycle <= 3"}:::gate
-        REPAIR -->|Retry| LLM
-        REPAIR -->|Exhausted| STOP["Report Blocked with Evidence"]:::blocked
-    end
-
-    subgraph DELIVERY ["5. Delivery & Audit"]
-        GIT --> DRAFT_PR["Open Traceable Draft PR"]:::deliver
-        DRAFT_PR --> AUDIT["Immutable Audit Trail & Telemetry"]:::deliver
-        STOP --> AUDIT
-    end
+    UI["Web (Next.js 16) & Desktop (Tauri 2)"] <==>|HTTP / REST / SSE| API["FastAPI Control Plane & RBAC"]
+    API -->|Task & Outbox Write| PG[("Neon / PostgreSQL")]
+    API <==>|Authorized Retrieval & Handoffs| MEM["orion_memory Service"]
+    ORCH["Orchestrator & Workflows (CI / Finding Repair)"] <==>|briefing / context / skills.match| MEM
+    MEM <==>|AsyncGeniffy SDK + Sanitization| GEN[("Geniffy Cloud API")]
+    PG -->|Transactional Outbox| CEL["Celery / Embedded Worker"]
+    CEL -->|Sanitized Events + Outcomes| MEM
+    ORCH <==>|Multi-Provider AI Gateway| LLM["Gemini / OpenRouter / OpenAI / Anthropic / Groq / DeepSeek / Ollama"]
+    ORCH -->|Isolated Sandbox Execution & Draft PRs| GH["Hardened Sandbox & GitHub App"]
 ```
 
-### 1. Issue-to-Draft-PR Pipeline
-- Ingests issue descriptions and user specifications.
-- Analyzes repository structure and indexes symbol references.
-- Synthesizes a structured, file-by-file implementation plan.
-- Implements code changes iteratively inside the sandbox.
-- Runs the repository's test suite to verify no regressions.
-- Submits an atomic, documented draft Pull Request.
-
-### 2. Autonomous CI Repair Pipeline
-- Detects failing GitHub Actions runs via webhooks.
-- Extracts failing step logs, stack traces, and compiler diagnostics.
-- Clones the target commit into an ephemeral sandbox and reproduces the exact failure.
-- Synthesizes targeted code fixes and executes the failing test command until green.
-- Verifies that no existing tests were modified or deleted.
-- Publishes a draft PR linking the failing workflow run and verification proof.
-
-### 3. Autonomous PR Review Pipeline
-- Performs multi-dimensional code reviews across 5 axes: correctness, architecture, security, readability, and performance.
-- Evaluates test coverage deltas and identifies untested edge cases.
-- Posts constructive, line-anchored review comments with suggested remediations.
-
-### 4. Dependency & Security Remediation Pipeline
-- Responds to Dependabot / security advisories.
-- Updates dependencies safely inside an isolated container.
-- Runs full regression test suites and generates compatibility reports before opening a PR.
+1. **Request & Authorization:** Web/Desktop clients authenticate via Supabase/GitHub OAuth + HTTP-only sessions + CSRF protection. `GENIFFY_API_KEY` stays strictly server-side.
+2. **Pre-Reasoning Context Assembly:** Before an agent turn or repair workflow starts, `retrieve_authorized_context()` queries Geniffy's `briefing()`, `context_full()`, `search()`, Timeline state (`now`, `lessons`, `intentions`), and `skills.match()`, filtering injection patterns before injecting context into whichever LLM provider is active.
+3. **Verification & Async Learning:** Code fixes run inside isolated sandboxes (`VerificationRunner` + `SecurityScanningEngine`). Outcomes flow transactionally to PostgreSQL and asynchronously via Celery to Geniffy (`memories.add`, `skills.outcome`, and `set_intention`).
 
 ---
 
-## System Architecture
+## Project structure
 
-ORION decouples web presentation, control plane coordination, deterministic policy evaluation, and worker sandbox execution:
-
-```mermaid
-flowchart TD
-    classDef web fill:#0F172A,stroke:#38BDF8,stroke-width:2px,color:#F8FAFC
-    classDef api fill:#1E1B4B,stroke:#818CF8,stroke-width:2px,color:#F8FAFC
-    classDef data fill:#2E1065,stroke:#C084FC,stroke-width:2px,color:#F8FAFC
-    classDef policy fill:#78350F,stroke:#F59E0B,stroke-width:2px,color:#FEF3C7
-    classDef worker fill:#064E3B,stroke:#34D399,stroke-width:2px,color:#F8FAFC
-    classDef sandbox fill:#14532D,stroke:#4ADE80,stroke-width:2px,color:#F8FAFC
-
-    subgraph PRESENTATION ["🌐 PRESENTATION LAYER"]
-        WEB["<b>ORION Web Console (Next.js 16)</b><br/>React 19 · Tailwind CSS 4 · App Router · Interactive Terminal & Monaco Diff"]:::web
-    end
-
-    subgraph CONTROL ["⚡ CONTROL PLANE API (FastAPI)"]
-        AUTH["<b>Identity & RBAC</b><br/>Supabase OAuth / Cookie Sessions"]:::api
-        OUTBOX["<b>Transactional Outbox</b><br/>HMAC SHA-256 Ingestion & Deduplication"]:::api
-        GATEWAY["<b>Model Gateway</b><br/>Multi-Provider LLM Router & Fallback Chain"]:::api
-        CIMON["<b>CI Monitor</b><br/>Workflow Telemetry & Automated Diagnosis"]:::api
-    end
-
-    subgraph GOVERNANCE ["🛡️ DETERMINISTIC GOVERNANCE & DATA"]
-        DB[("<b>Database Storage</b><br/>PostgreSQL / SQLite · Alembic Head")]:::data
-        POLICY["<b>Deterministic Policy Broker</b><br/>Risk Classes R0–R4 · Allow/Deny Rules"]:::policy
-        QUEUE["<b>Background Queue</b><br/>Redis Bus / In-Process Worker Tasks"]:::data
-    end
-
-    subgraph EXECUTION ["🔒 HARDENED EXECUTION WORKERS"]
-        ORCH["<b>Orchestration Engine</b><br/>Autonomous Multi-Turn Agent State Graph"]:::worker
-        SANDBOX["<b>Hardened Sandbox</b><br/>Local Isolated Subprocess / Docker Container · Sterile Env"]:::sandbox
-        GIT["<b>Git Broker</b><br/>Cryptographic Commits · Branch Isolation · Verified Draft PRs"]:::worker
-    end
-
-    WEB <==>|HTTP / REST / SSE Streams| CONTROL
-    AUTH & OUTBOX & GATEWAY & CIMON --> POLICY & DB & QUEUE
-    POLICY & QUEUE --> ORCH
-    ORCH --> SANDBOX
-    SANDBOX --> GIT
+```text
+ORION/
+├── README.md                                  # Project overview & Buildathon submission guide
+├── .env.example                               # All backend/frontend env vars (no committed secrets)
+├── .mcp.json.example                          # Official Geniffy MCP server config example
+├── .gitignore                                 # Excludes .env, local SQLite DB, build artifacts
+├── pyproject.toml                             # Python workspace & uv dependencies
+├── start.bat / start-desktop.bat              # Windows Web & Tauri Desktop launchers
+├── apps/
+│   ├── web/                                   # Next.js 16 + React 19 + Tailwind CSS 4 web UI
+│   │   └── src/components/settings/pages/     # Settings UI incl. collapsible MemorySettings.tsx
+│   └── desktop/                               # Tauri 2 + Vite + Rust desktop app wrapping web UI
+├── packages/
+│   ├── contracts/                             # Shared Pydantic domain & policy contracts
+│   └── policy/                                # Deterministic ToolBroker & R0–R4 security rules
+├── services/
+│   ├── memory/src/orion_memory/               # Dedicated Geniffy SDK adapter, sanitization, skills & timeline
+│   ├── api/src/orion_api/                     # FastAPI routes (memory, sessions, security, GitHub, webhooks)
+│   ├── orchestrator/src/orion_orchestrator/   # Agent runtime, CI/finding repair specialists, model gateway
+│   └── worker/src/orion_worker/               # Celery / embedded background outbox sync & scanners
+├── infra/migrations/versions/                 # Alembic migrations (incl. 0014_geniffy_memory, 0015_session_handoff)
+├── scripts/                                   # Benchmark, migration, OpenAPI & monitoring helpers
+├── tests/                                     # Unit, API integration, security & cross-session E2E suites
+└── docs/                                      # Architecture, GENIFFY_INTEGRATION.md, GENIFFY_MCP_SETUP.md, BUILDATHON_DEMO.md
 ```
 
 ---
 
-## Security & Containment Boundaries
-
-ORION is engineered around zero-trust execution principles:
-
-### Risk Classification Matrix (R0–R4)
-
-| Risk Level | Operations | Policy Action | Example Commands |
-|---|---|---|---|
-| **R0: Safe Read-Only** | Inspecting files, listing directories, reading git status | **Auto-Allowed** | `git status`, `ls -la`, `cat file.py` |
-| **R1: Scoped Execution** | Running tests, formatters, typecheckers, linters | **Auto-Allowed in Sandbox** | `pytest tests/`, `npm test`, `ruff check` |
-| **R2: Monitored Mutation** | Modifying non-protected code, editing files | **Allowed with Budget Caps** | `sed`, writing files, updating dependencies |
-| **R3: Privileged Git Action**| Creating branches, pushing commits, opening draft PRs | **Requires Consent Policy** | `git push origin orion/fix-ci-...` |
-| **R4: Forbidden Operation** | Force push, git reset hard, delete branch, secrets export | **Hard Denied** | `git push -f`, `env`, accessing `.env` |
-
-### Defense-in-Depth Protections
-1. **Directory Escape Prevention:** Every file read, write, and command execution verifies that the target canonical path resolves strictly within the assigned sandbox root directory.
-2. **Environment Variable Scrubbing:** Sandboxed processes receive a sterile environment. Cloud provider credentials (`GEMINI_API_KEY`, `GITHUB_TOKEN`, `SUPABASE_JWT_SECRET`, etc.) are completely expunged.
-3. **Dual CSRF Protection:** State-mutating HTTP requests require both an HTTP-only secure cookie and a matching `X-CSRF-Token` header.
-4. **Minimal OAuth Scopes:** GitHub OAuth authentication requests read-only identity scopes (`read:user`, `user:email`), strictly avoiding broad repository read/write token grants.
-5. **SSRF Validation:** All outgoing model and webhook URLs are strictly validated against private, loopback, and cloud metadata network ranges.
-
----
-
-## Multi-Provider AI Inference Gateway
-
-ORION features an enterprise multi-model inference gateway with automatic latency bounding and rate-limit cooldown management:
-
-| Provider | Supported Models | Primary Specialization | Streaming | Tool Calling |
-|---|---|---|:---:|:---:|
-| **Google Gemini** | `gemini-2.5-flash`, `gemini-2.5-pro`, `gemini-1.5-flash` | High-throughput reasoning & planning | Yes | Native |
-| **Groq** | `llama-3.3-70b-versatile`, `qwen/qwen3.8-27b`, `mixtral-8x7b` | Ultra-low-latency real-time code generation | Yes | Native |
-| **OpenRouter** | `anthropic/claude-3.5-sonnet`, `openai/gpt-4o`, `deepseek/deepseek-r1` | Universal multi-model fallback gateway | Yes | Native |
-| **Cloudflare Workers AI** | `@cf/meta/llama-3.3-70b-instruct-fp8-fast`, `@cf/qwen/qwen2.5-coder-32b` | Edge inference & cost-efficient tasks | Yes | OpenFormat |
-| **Anthropic** | `claude-3-7-sonnet`, `claude-3-5-haiku` | Deep architectural analysis & code review | Yes | Native |
-| **OpenAI** | `gpt-4o`, `gpt-4o-mini`, `o1-mini` | General reasoning and structured JSON output | Yes | Native |
-| **DeepSeek** | `deepseek-chat`, `deepseek-coder` | High-efficiency code generation | Yes | Native |
-| **Cerebras** | `llama3.1-70b`, `llama3.1-8b` | Instantaneous token streaming | Yes | Native |
-| **Ollama** | `codellama`, `qwen2.5-coder`, `deepseek-r1` | 100% air-gapped local offline execution | Yes | Native |
-
-### Resilient Fallback Chain
-- Each provider attempt is bounded by a **15-second latency threshold**.
-- If a provider triggers rate limits (HTTP 429), it enters an automatic **60-second cooldown** state, and the runtime seamlessly routes the request to the next configured fallback model.
-
----
-
-## Quickstart & Setup
+## Run it locally
 
 ### Prerequisites
-- **Python 3.11+**
-- **[uv](https://github.com/astral-sh/uv)** (High-performance Python package manager)
+- **Python 3.11+** and **[uv](https://github.com/astral-sh/uv)**
 - **Node.js 20.9+** & **npm**
-- **Git**
-- *(Optional)* **Docker Desktop** (For containerized sandbox isolation)
+- *(Optional, for Desktop)* **Rust / Cargo** (`apps/desktop/src-tauri`)
 
-### 1. One-Click Launch (Windows)
-```cmd
-start.bat
-```
-`start.bat` verifies dependencies, syncs Python packages, installs npm dependencies, migrates the database, and launches both the FastAPI API server (`http://127.0.0.1:8000`) and the Next.js frontend (`http://localhost:3000`).
+### Quick Setup
 
-### Background scanning (Windows, no Docker or Redis)
 ```bash
-uv run orion background install   # starts at login, shows a tray icon
-```
-ORION then scans your enrolled repositories in the background whenever the PC is on. See [docs/BACKGROUND_MODE.md](docs/BACKGROUND_MODE.md), including GitHub Actions verified draft PRs (`ORION_REPAIR_VERIFICATION=github_actions`).
-
----
-
-### 2. Manual Step-by-Step Launch
-
-#### Step 1: Clone Repository & Install Python Packages
-```bash
-git clone https://github.com/8ernity/ORION.git
+git clone https://github.com/8ernity/0RI0N..git ORION
 cd ORION
+cp .env.example .env    # Add GENIFFY_API_KEY, GENIFFY_ENABLED=true, DATABASE_URL, and at least one AI provider key
 uv sync --extra dev
-```
-
-#### Step 2: Configure Environment Variables
-```bash
-cp .env.example .env
-```
-Edit `.env` to configure your preferred credentials:
-```env
-# Application Settings
-APP_ENV=development
-API_BASE_URL=http://127.0.0.1:8000
-WEB_BASE_URL=http://localhost:3000
-DATABASE_URL=sqlite+aiosqlite:///./orion.db
-
-# Security Secrets (Generate random 32-byte strings for production)
-SESSION_SECRET=dev-session-secret-change-in-prod
-CSRF_SECRET=dev-csrf-secret-change-in-prod
-PLATFORM_ADMIN_EMAIL=admin@example.com
-
-# Core AI Providers (Configure at least one)
-GEMINI_API_KEY=your_gemini_api_key_here
-GROQ_API_KEY=your_groq_api_key_here
-OPENROUTER_API_KEY=your_openrouter_api_key_here
-
-# Supabase Auth (Optional for local dev, required for Google/GitHub OAuth)
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_ANON_KEY=your_supabase_anon_key
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-SUPABASE_JWT_SECRET=your_supabase_jwt_secret
-```
-
-#### Step 3: Run Database Migrations
-```bash
 uv run alembic upgrade head
 ```
 
-#### Step 4: Launch Backend API Server
+**Start Backend API & Web App:**
 ```bash
+# Terminal 1 — FastAPI control plane (http://127.0.0.1:8000)
 uv run uvicorn orion_api.main:app --host 127.0.0.1 --port 8000 --reload
-```
 
-#### Step 5: Launch Web Frontend
-```bash
+# Terminal 2 — Next.js 16 frontend (http://localhost:3000)
 cd apps/web
 npm install
 npm run dev
 ```
-Open **[http://localhost:3000](http://localhost:3000)** in your browser.
 
----
+*(On Windows, you can also run `start.bat` for Web+API or `start-desktop.bat` for the compiled Tauri 2 Desktop app + embedded background worker.)*
 
-## Verification & Quality Gates
-
-ORION maintains strict verification standards with complete reproducibility:
+### Verify & Run Benchmark
 
 ```bash
-# 1. Full Backend Test Suite (350 passed)
-uv run pytest -q --cov=orion_api --cov=orion_orchestrator --cov=orion_worker --cov=orion_policy
+# Run Geniffy memory, Skills, Timeline, CI repair, repository source, and security suites
+uv run pytest tests/unit/test_memory_service.py tests/integration/test_memory_api_and_e2e.py tests/integration/test_workflow_ci_repair.py tests/integration/test_security_monitoring.py tests/integration/test_session_repository_source.py tests/integration/test_chat_security_draft_pr.py -v
 
-# 2. Python Static Type Analysis (clean across 102 source files)
-uv run mypy services packages
+# Opt-in live Geniffy API smoke test (uses a dedicated disposable space)
+RUN_LIVE_GENIFFY_SMOKE=1 GENIFFY_API_KEY=<key> uv run pytest tests/integration/test_geniffy_live_smoke.py -v
 
-# 3. Python Code Linter & Formatter (Clean)
-uv run ruff check services packages tests infra
-
-# 4. Web Frontend Static Type Analysis (0 errors)
-cd apps/web && npm run typecheck
-
-# 5. Web Frontend Linting (0 warnings, 0 errors)
-cd apps/web && npm run lint
-
-# 6. Web Frontend Production Build
-cd apps/web && npm run build
-
-# 7. OpenAPI Contract Synchronization Check
-uv run python scripts/export_openapi.py --check
-
-# 8. Database Migration Status Check
-uv run alembic current
+# Reproduce memory-off vs memory-on benchmark
+uv run python scripts/benchmark_geniffy_memory.py --live
 ```
 
+Never commit `.env`. Keep `GENIFFY_API_KEY` exclusively on the backend (`services/api` and `services/worker`), never in frontend bundles or Tauri client code.
 
 ---
 
-## Core Documentation
+## Tech stack
 
-For comprehensive engineering specifications, architectural blueprints, and security documentation:
-
-| Document | Description |
-|---|---|
-| [**docs/PRD.md**](docs/PRD.md) | Product Requirements Document: Vision, user personas, operational limits, and acceptance criteria. |
-| [**docs/ARCHITECTURE.md**](docs/ARCHITECTURE.md) | System Architecture: Detailed component topologies, sequence diagrams, and interface contracts. |
-| [**docs/SECURITY.md**](docs/SECURITY.md) | Security Blueprint: Threat model, trust boundaries, Risk Classes R0–R4, and secret handling. |
-| [**docs/WORKFLOWS.md**](docs/WORKFLOWS.md) | Autonomous Workflows: State machines for Issue-to-PR, CI Repair, and PR Reviews. |
-| [**docs/API_SPEC.md**](docs/API_SPEC.md) | API Specification: Complete REST endpoints, request schemas, and Server-Sent Event formats. |
-| [**docs/DATA_MODEL.md**](docs/DATA_MODEL.md) | Data Architecture: Entity relational diagrams, table schemas, and Alembic migration logs. |
-| [**docs/TESTING.md**](docs/TESTING.md) | Testing Strategy: Unit testing, integration suites, adversarial fixtures, and verification matrices. |
-| [**docs/BACKGROUND_MODE.md**](docs/BACKGROUND_MODE.md) | Background Mode: tray app that scans while the PC is on, and GitHub Actions verified draft PRs.
-| [**docs/ORION_RENDER_STAGING_DEPLOYMENT.md**](docs/ORION_RENDER_STAGING_DEPLOYMENT.md) | Render staging deployment guide: services, environment and rollback. |
+| Layer | Choice |
+| --- | --- |
+| **Frontend** | Next.js `16.4.5`, React `19.2.x`, TypeScript, Tailwind CSS 4 |
+| **Desktop** | Tauri 2 (`orion-desktop`), Vite 6, WebView2, Native OS Notifications & System Tray |
+| **Backend** | FastAPI `0.115+`, Python `3.11+`, SQLAlchemy (Async) + Alembic, Celery + Redis |
+| **Database** | Neon PostgreSQL (authoritative operational store & transactional outbox; SQLite for offline tests) |
+| **AI model** | Multi-provider Gateway: Google Gemini, OpenRouter, OpenAI, Anthropic, Groq, DeepSeek, Cohere, Cloudflare Workers AI, Ollama |
+| **Memory** | **Geniffy** (`geniffy==0.8.0` `AsyncGeniffy` SDK + official MCP `https://api.geniffy.com/mcp`) |
 
 ---
 
-## Project Structure
+## Pre-Existing Project Disclosure
 
-```text
-ORION/
-├── apps/
-│   └── web/                     # Next.js 16 Web Dashboard & Engineering Console
-│       ├── public/              # Static assets, branding, and logo
-│       ├── src/
-│       │   ├── app/             # App Router pages (Workspace, CI Monitor, Repositories, etc.)
-│       │   ├── components/      # UI components (Pill composer, Diff viewer, Globe, Modals)
-│       │   ├── lib/             # API clients, Supabase wrappers, utilities
-│       │   └── types/           # Generated TypeScript API contracts and schemas
-├── apps/desktop/                 # Tauri 2 desktop client (reuses the web pages)
-├── packages/
-│   ├── contracts/               # Shared Pydantic models & OpenAPI contracts
-│   └── policy/                  # Deterministic Policy Broker (Risk classes, path filters)
-├── services/
-│   ├── api/                     # FastAPI control plane (Auth, Webhooks, Repos, Sessions)
-│   ├── orchestrator/            # Autonomous workflow engine & AI model gateway
-│   └── worker/                  # Background task consumers & sandbox execution adapters
-├── infra/                       # Database migrations (Alembic), Dockerfiles, deployment manifests
-├── tests/                       # Complete test suite (Unit, integration, adversarial fixtures)
-├── scripts/                     # OpenAPI export, migration helpers, verification scripts
-├── docs/                        # Complete technical and architectural documentation pack
-├── pyproject.toml               # Python project configuration and dependency specifications
-├── start.bat                    # One-click launch script for local development
-└── README.md                    # Project documentation
-```
+- **Built Before Buildathon 2026:** The core ORION platform (FastAPI backend, Next.js + Tauri 2 workspace & settings console, GitHub App OAuth/webhooks, Neon/PostgreSQL models, transactional outbox, Celery worker, multi-provider AI gateway, isolated sandboxes, and continuous security monitoring).
+- **Built / Upgraded During Buildathon 2026:** Full Geniffy integration (`services/memory/src/orion_memory`), migrations `0014_geniffy_memory` & `0015_session_handoff_and_finding_triage`, strict credential sanitization & prompt-injection containment, server-isolated user/workspace/repository spaces, **Continue Fresh** 1-click chat handoffs (`Continued from <chat>` divider), **Geniffy Skills Playbook Loop** (`skills.match` / `outcome` / `retire` / `restore`) inside CI & finding repair, **Geniffy Timeline & State** (`now`, `episodes`, `lessons`, `intentions` auto-closing on verified fixes), Geniffy-backed security false-positive triage, collapsible **Memory & Context** dashboard UI, live cross-agent continuity demo, opt-in live Geniffy smoke tests, and reproducible benchmark.
+- **Additional Documentation:** [docs/GENIFFY_INTEGRATION.md](docs/GENIFFY_INTEGRATION.md), [docs/GENIFFY_MCP_SETUP.md](docs/GENIFFY_MCP_SETUP.md), [docs/BUILDATHON_DEMO.md](docs/BUILDATHON_DEMO.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
-## License
+## Team
 
-This project is licensed under the terms of the **MIT License**. See [LICENSE](LICENSE) for details.
+| Name | Role | GitHub |
+| --- | --- | --- |
+| **Arpan Biswas** | Creator, Principal Architect & Full-Stack Engineer | [@8ernity](https://github.com/8ernity) |
 
-<div align="center">
-  <sub>Built with precision by the ORION Engineering Team · Hardened for autonomous reliability.</sub>
-</div>
+---
+
+## Submission checklist
+
+- [x] **Save, return, retrieve & continue:** Verified across unit, integration, and live hosted `api.geniffy.com` spaces (including Continue Fresh handoffs, Skills Playbook Loop, and Timeline State)
+- [x] **Geniffy wired into the core flow:** Linked above across [orion_memory](services/memory/src/orion_memory/), [sessions.py](services/api/src/orion_api/routes/sessions.py), [memory.py](services/api/src/orion_api/routes/memory.py), [ci_repair.py](services/orchestrator/src/orion_orchestrator/workflows/ci_repair.py), [finding_repair.py](services/orchestrator/src/orion_orchestrator/workflows/finding_repair.py), and [engine.py](services/orchestrator/src/orion_orchestrator/engine.py)
+- [ ] **3-minute demo video & slides PDF:** Replace `<add-3-minute-demo-video-link>` and `<add-slides-pdf-link>` once final video/slides are exported
+- [x] **Secret safety:** `.env.example` committed, `.gitignore` excludes `.env`, and `GENIFFY_API_KEY` stays strictly server-side
+- [ ] **Developer feedback form:** Final submission step before judging lock
+
+---
+
+<p align="center">Built at <a href="https://www.buildathon.studio1hq.com">Buildathon 2026</a> by Studio1 · Memory by <a href="https://geniffy.com">Geniffy</a></p>

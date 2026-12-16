@@ -18,6 +18,7 @@ import { DeviceStorageSettings } from "./pages/DeviceStorageSettings";
 import { GeneralSettings } from "./pages/GeneralSettings";
 import { GitHubSettings } from "./pages/GitHubSettings";
 import { KeyboardSettings } from "./pages/KeyboardSettings";
+import { MemorySettings } from "./pages/MemorySettings";
 import { ModelSettings } from "./pages/ModelSettings";
 import { MonitoringSettings } from "./pages/MonitoringSettings";
 import { NotificationSettings } from "./pages/NotificationSettings";
@@ -36,6 +37,7 @@ const SECTION_COMPONENTS: Record<
   appearance: AppearanceSettings,
   notifications: NotificationSettings,
   personalization: PersonalizationSettings,
+  memory: MemorySettings,
   shortcuts: KeyboardSettings,
   github: GitHubSettings,
   agents: AgentSettings,

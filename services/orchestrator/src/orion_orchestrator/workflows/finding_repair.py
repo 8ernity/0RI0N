@@ -88,6 +88,24 @@ async def repair_finding(
         else ""
     )
     before_rules = Counter(h.rule_id for h in before)
+
+    matched_skills: list[dict[str, Any]] = []
+    try:
+        from orion_api.services.memory_store import match_authorized_repair_skills
+
+        matched_skills = await match_authorized_repair_skills(
+            db,
+            repo_id=str(state.repo_id),
+            error=f"{hit.rule_id}: {hit.title}\n{matched_line}",
+            command=" ".join(command) if command else None,
+        )
+        if matched_skills:
+            state.untrusted_input = {
+                **state.untrusted_input,
+                "matched_skill_ids": [int(s["id"]) for s in matched_skills if s.get("id")],
+            }
+    except Exception:
+        matched_skills = []
     max_attempts = max(1, min(int(policy.max_repair_cycles or 3), 3))
     feedback: str | None = None
     last_error = "No usable fix was generated for the affected file."
@@ -102,6 +120,16 @@ async def repair_finding(
             "matched_line": matched_line,
             "guidance": hit.remediation_guidance,
         }
+        if matched_skills:
+            context_item["matched_repair_skills"] = [
+                {
+                    "id": s.get("id"),
+                    "name": s.get("name"),
+                    "fix_summary": s.get("fix_summary"),
+                    "steps": s.get("steps", []),
+                }
+                for s in matched_skills[:3]
+            ]
         if feedback:
             context_item["previous_attempt_feedback"] = feedback
         proposal, usage = await gateway.complete_structured(

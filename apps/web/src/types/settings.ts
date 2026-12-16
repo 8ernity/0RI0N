@@ -274,3 +274,175 @@ export interface DeviceStorageStats {
   config_dir: string;
   temp_bytes: number;
 }
+
+export type MemoryScope = "user" | "workspace" | "repository";
+export type MemoryApprovalPolicy = "auto_verified_only" | "auto_all_sanitized" | "manual_approval";
+
+export interface MemoryScopeConfig {
+  scope: MemoryScope;
+  owner_id: string;
+  space_id: string;
+  enabled: boolean;
+  auto_retrieve: boolean;
+  auto_save: boolean;
+  approval_policy: MemoryApprovalPolicy;
+  retention_days?: number | null;
+  last_retrieval_at?: string | null;
+  last_synced_at?: string | null;
+  deletion_pending: boolean;
+  deletion_error?: string | null;
+}
+
+export interface MemoryStatusResponse {
+  backend_enabled: boolean;
+  configured: boolean;
+  environment: string;
+  connected: boolean;
+  circuit_open: boolean;
+  connection_status: string;
+  detail?: string | null;
+  last_retrieval_at?: string | null;
+  last_synced_at?: string | null;
+  sync_counts: {
+    pending: number;
+    failed: number;
+    dead_letter: number;
+    synced: number;
+    awaiting_approval: number;
+  };
+  scopes: Record<MemoryScope, MemoryScopeConfig | null>;
+}
+
+export interface MemoryItemRecord {
+  id: number;
+  scope: MemoryScope;
+  space_id: string;
+  text: string;
+  kind: string;
+  about?: string | null;
+  status: string;
+  learned_at?: string | null;
+  said_at?: string | null;
+  source_id?: string | null;
+  source_title?: string | null;
+  labels: Record<string, string>;
+}
+
+export interface ProjectMemoryHighlights {
+  total_memories: number;
+  latest_handoff?: MemoryItemRecord | null;
+  latest_verified_fix?: MemoryItemRecord | null;
+  outstanding_failed_attempts: MemoryItemRecord[];
+  recent_memories: MemoryItemRecord[];
+}
+
+export interface MemoryDetailRecord {
+  memory: MemoryItemRecord;
+  quote?: string | null;
+  history: MemoryItemRecord[];
+}
+
+export interface MemoryInspectResponse {
+  scope: MemoryScope;
+  space_id: string;
+  query: string;
+  briefing: string;
+  memories: MemoryItemRecord[];
+  total: number;
+  next_cursor?: number | null;
+  highlights?: ProjectMemoryHighlights | null;
+  degraded?: boolean;
+  error?: string | null;
+}
+
+export interface CrossAgentDemoResult {
+  repository: string;
+  provider_source: string;
+  space_id?: string | null;
+  agent_a: {
+    session_id: string;
+    failed_event_id?: string | null;
+    verified_event_id?: string | null;
+    handoff_event_id?: string | null;
+    sync: Record<string, number>;
+  };
+  agent_b: {
+    session_id: string;
+    conversation_history_reused: boolean;
+    briefing_present: boolean;
+    briefing_preview: string;
+    memory_count: number;
+    failed_attempts_count: number;
+    verified_fixes_count: number;
+    handoffs_count: number;
+    sources: Array<Record<string, string>>;
+    degraded: boolean;
+    degraded_reason?: string | null;
+    prompt_block: string;
+  };
+}
+
+export interface MemorySyncEventItem {
+  id: string;
+  scope: MemoryScope;
+  owner_id: string;
+  workspace_id?: string | null;
+  repo_id?: string | null;
+  event_type: string;
+  source_ref: string;
+  title: string;
+  status: string;
+  attempt_count: number;
+  last_error?: string | null;
+  created_at: string;
+  last_attempted_at?: string | null;
+  synced_at?: string | null;
+}
+
+export interface MemoryAuditItem {
+  id: string;
+  scope: MemoryScope;
+  operation: string;
+  status: string;
+  detail?: string | null;
+  created_at: string;
+}
+
+export interface MemoryUsageResponse {
+  available: boolean;
+  raw: Record<string, unknown>;
+  error?: string | null;
+}
+
+export interface SkillPlaybookRecord {
+  id: number;
+  name: string;
+  title: string;
+  description: string;
+  trigger: string;
+  fix_summary: string;
+  steps: string[];
+  project?: string | null;
+  retired: boolean;
+  score?: number | null;
+  raw: Record<string, unknown>;
+}
+
+export interface MemorySkillsResponse {
+  scope: MemoryScope;
+  space_id: string;
+  project?: string | null;
+  active: SkillPlaybookRecord[];
+  retired: SkillPlaybookRecord[];
+  report: Record<string, unknown>;
+}
+
+export interface MemoryTimelineResponse {
+  scope: MemoryScope;
+  space_id: string;
+  project?: string | null;
+  now: Array<Record<string, unknown>>;
+  episodes: Array<Record<string, unknown>>;
+  lessons: Array<Record<string, unknown>>;
+  intentions: Array<Record<string, unknown>>;
+}

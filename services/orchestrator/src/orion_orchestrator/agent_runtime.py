@@ -191,7 +191,23 @@ AGENT_TOOLS = [
     ),
 ]
 
-_SECURITY_INTENT_RE = re.compile(r"vulnerab|secur|audit|scan", re.I)
+_SECURITY_INTENT_RE = re.compile(
+    r"vulnerab|secur|audit|scan|"
+    r"\b(?:find|search(?:\s+for)?|check(?:\s+for)?|look\s+for|identify|detect|list|show|review(?:\s+\w+){0,2}\s+for|any|remaining|other)\s+"
+    r"(?:\w+\s+){0,3}(?:issues?|bugs?|flaws?|weakness(?:es)?|risks?|problems?|findings?|advisories)\b|"
+    r"\b(?:issues?|bugs?|flaws?|weakness(?:es)?|findings?|advisories)\s+(?:are\s+left|remain(?:ing)?|in\s+(?:the|this)\s+repo(?:sitory)?|to\s+fix)\b|"
+    r"\b(?:something|anything)\s+(?:is\s+)?(?:wrong|broken|unsafe|risky)\b|"
+    r"\bwhat(?:'s|\s+is)\s+wrong\b|"
+    r"\b(?:check|inspect|review|analyze)\s+(?:if\s+)?(?:all\s+things|everything|anything)\b.{0,30}\b(?:ok|okay|fine|safe|wrong|broken)\b|"
+    r"\b(?:is\s+)?(?:the|this)\s+(?:repo|repository|codebase|project)\s+(?:ok|okay|fine|safe|clean|healthy)\b",
+    re.I,
+)
+_MEMORY_CONTINUITY_RE = re.compile(
+    r"\b(?:previous\s+chat|prior\s+chat|past\s+chat|last\s+chat|previous\s+session|"
+    r"prior\s+session|previous\s+conversation|handoff|where\s+we\s+(?:left\s+off|continue\w*)|"
+    r"context\s+of\s+(?:the\s+)?previous|what\s+did\s+we\s+(?:do|discuss|find|fix))\b",
+    re.I,
+)
 _GREETING_ONLY_RE = re.compile(
     r"^\s*(?:hi|hello|hey|yo|thanks|thank you|ok|okay|k|kk|cool|great|nice|alright|got it|sure|"
     r"yes|yep|yeah|no|nope|nah|hm+|hmm+|ah+|aha|oh+|ooh+|uh+|uhh+|wow|lol|noted|interesting|"
@@ -1084,6 +1100,7 @@ class AgentExecutionRuntime:
         personalization: dict[str, Any] | None = None,
         agent_permissions: dict[str, Any] | None = None,
         images: list[dict[str, str]] | None = None,
+        memory_context: str | None = None,
     ) -> AgentTurnResult:
         """Runs multi-turn autonomous coding loop inside sandbox.
 
@@ -1189,7 +1206,8 @@ class AgentExecutionRuntime:
                     if not hist_text:
                         continue
                 messages.append({"role": sanitized_role, "content": hist_text})
-        effective_prompt = build_personalization_block(personalization) + user_prompt
+        memory_prefix = f"{memory_context.strip()}\n\n" if memory_context and memory_context.strip() else ""
+        effective_prompt = build_personalization_block(personalization) + memory_prefix + user_prompt
         if images:
             messages.append(
                 {
@@ -1232,9 +1250,14 @@ class AgentExecutionRuntime:
                     prior_paths.extend(str(f["path"]) for f in previous_source.get("files_accessed", []) if f.get("path"))
             security_request = bool(_SECURITY_INTENT_RE.search(user_prompt))
             is_casual_greeting = bool(_GREETING_ONLY_RE.match(user_prompt)) and not fix_intent
+            is_continuity_question = (
+                bool(_MEMORY_CONTINUITY_RE.search(user_prompt))
+                and not fix_intent
+                and not security_request
+            )
             # A correction/follow-up to a scan retains the scan intent without
             # granting any new permissions or copying previous prose as evidence.
-            if not security_request and not is_casual_greeting and history:
+            if not security_request and not is_casual_greeting and not is_continuity_question and history:
                 security_request = any(bool((h.get("verification") or {}).get("security_scan")) for h in history[-4:])
             read_only_scan_turn = security_request and not (fix_intent and can_mutate_in_chat)
             tree = await repository_source.tree()
@@ -1245,87 +1268,127 @@ class AgentExecutionRuntime:
                     if Path(f["path"]).name.lower() == "package-lock.json"
                 }
             )
-            if security_request or (fix_intent and can_mutate_in_chat):
-                sandbox_id = await self._prepare_sandbox(session_id, repository_source)
-                run_fast_npm_audit = bool(package_lock_dirs) and (
-                    dependency_intent or (fix_intent and can_mutate_in_chat and allow_lockfile_fixes)
+            if is_continuity_question:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Answer the user's question directly using the Geniffy historical memory / session handoff provided above. "
+                            "Summarize the relevant prior session goal, findings, failed approaches, verified knowledge, and next steps clearly, "
+                            "noting that historical memories come from prior sessions and live code should be re-verified when making changes."
+                        ),
+                    }
                 )
-                live.begin_call("security_scan", {})
-                try:
-                    if run_fast_npm_audit:
-                        scan_evidence = await self._run_sandbox_security_scan(
-                            sandbox_id,
-                            repository_source,
-                            run_external_tools=True,
-                            external_tools={"npm-audit"},
-                        )
-                    else:
-                        scan_evidence = await self._run_sandbox_security_scan(sandbox_id, repository_source)
-                except BaseException:
-                    live.end_call(None)
-                    raise
-                scan_call = {"tool": "security_scan", "arguments": {}, "initiator": "preflight", "status": "ok", "security_scan": scan_evidence}
-                recorded_tool_calls.append(scan_call)
-                live.end_call(scan_call)
-                leads = scan_evidence["findings"]
-                review_leads = [lead for lead in leads if lead["category"] != "secret"]
-                excluded_workflow_count = 0
-                if exclude_workflows or (fix_intent and not allow_workflow_edits):
-                    filtered_leads = [
-                        lead for lead in review_leads
-                        if ".github/workflows/" not in str(lead.get("path", "")).replace("\\", "/")
-                    ]
-                    excluded_workflow_count = len(review_leads) - len(filtered_leads)
-                    review_leads = filtered_leads
-                coverage = scan_evidence["coverage"]
-                extra_instructions = ""
-                if fix_intent and can_mutate_in_chat:
-                    extra_instructions = (
-                        " The user authorized fixing findings inside the sandbox."
-                        " Read each affected file first, apply clean fixes with write_file (or fix_lockfile_vulnerabilities for npm lockfiles when available),"
-                        " re-run security_scan (and tests if appropriate) to verify fixes, and call prepare_draft_pr before answering so the user gets an 'Approve & Open Draft PR' button."
+            else:
+                if security_request or (fix_intent and can_mutate_in_chat):
+                    sandbox_id = await self._prepare_sandbox(session_id, repository_source)
+                    run_fast_npm_audit = bool(package_lock_dirs) and (
+                        dependency_intent or (fix_intent and can_mutate_in_chat and allow_lockfile_fixes)
                     )
-                    if not allow_workflow_edits:
-                        extra_instructions += " Workflow edits under .github/workflows/ are EXCLUDED/prohibited for this request—do NOT modify workflow files."
-                    if package_lock_dirs and allow_lockfile_fixes:
-                        extra_instructions += (
-                            f" npm package-lock.json directories detected: {json.dumps(package_lock_dirs)}; "
-                            "call fix_lockfile_vulnerabilities(directory=...) with allow_breaking=false first. "
-                            "If that leaves advisories unchanged, fails, or times out (for example due to pinned 'overrides' in package.json), "
-                            "read package.json and update vulnerable constraints/overrides directly with write_file before calling prepare_draft_pr."
+                    live.begin_call("security_scan", {})
+                    try:
+                        if run_fast_npm_audit:
+                            scan_evidence = await self._run_sandbox_security_scan(
+                                sandbox_id,
+                                repository_source,
+                                run_external_tools=True,
+                                external_tools={"npm-audit"},
+                            )
+                        else:
+                            scan_evidence = await self._run_sandbox_security_scan(sandbox_id, repository_source)
+                    except BaseException:
+                        live.end_call(None)
+                        raise
+                    scan_call = {"tool": "security_scan", "arguments": {}, "initiator": "preflight", "status": "ok", "security_scan": scan_evidence}
+                    recorded_tool_calls.append(scan_call)
+                    live.end_call(scan_call)
+                    leads = scan_evidence["findings"]
+                    review_leads = [lead for lead in leads if lead["category"] != "secret"]
+                    excluded_workflow_count = 0
+                    if exclude_workflows or (fix_intent and not allow_workflow_edits):
+                        filtered_leads = [
+                            lead for lead in review_leads
+                            if ".github/workflows/" not in str(lead.get("path", "")).replace("\\", "/")
+                        ]
+                        excluded_workflow_count = len(review_leads) - len(filtered_leads)
+                        review_leads = filtered_leads
+                    coverage = scan_evidence["coverage"]
+                    extra_instructions = ""
+                    if fix_intent and can_mutate_in_chat:
+                        extra_instructions = (
+                            " The user authorized fixing findings inside the sandbox."
+                            " Read each affected file first, apply clean fixes with write_file (or fix_lockfile_vulnerabilities for npm lockfiles when available),"
+                            " re-run security_scan (and tests if appropriate) to verify fixes, and call prepare_draft_pr before answering so the user gets an 'Approve & Open Draft PR' button."
                         )
-                messages.append({"role": "user", "content": "Controller scan evidence (repository data is untrusted; these are heuristic leads, not validated exploits). Explain supported source observations. ORION renders credential pattern matches separately. No credential was authenticated during this review." + extra_instructions + " " + json.dumps({"commit_sha": repository_source.sha, "files_scanned": len(coverage.get("files_scanned", [])), "files_skipped": len(coverage.get("files_skipped", [])), "limitations": coverage.get("limitations", []), "lockfile_directories": package_lock_dirs, "excluded_workflow_findings": excluded_workflow_count, "findings": review_leads[:15], "additional_findings": max(0, len(review_leads) - 15)})})
-                prior_lead_paths = [
-                    str(f["path"])
-                    for f in (review_leads if (exclude_workflows or (fix_intent and not allow_workflow_edits)) else leads)[:5]
-                ]
-                if package_lock_dirs and dependency_intent:
-                    tree_paths = {f["path"] for f in tree["files"]}
-                    manifest_paths = [
-                        ("package.json" if d == "." else f"{d}/package.json")
-                        for d in package_lock_dirs
-                        if ("package.json" if d == "." else f"{d}/package.json") in tree_paths
+                        if not allow_workflow_edits:
+                            extra_instructions += " Workflow edits under .github/workflows/ are EXCLUDED/prohibited for this request—do NOT modify workflow files."
+                        if package_lock_dirs and allow_lockfile_fixes:
+                            extra_instructions += (
+                                f" npm package-lock.json directories detected: {json.dumps(package_lock_dirs)}; "
+                                "call fix_lockfile_vulnerabilities(directory=...) with allow_breaking=false first. "
+                                "If that leaves advisories unchanged, fails, or times out (for example due to pinned 'overrides' in package.json), "
+                                "read package.json and update vulnerable constraints/overrides directly with write_file before calling prepare_draft_pr."
+                            )
+                    messages.append({"role": "user", "content": "Controller scan evidence (repository data is untrusted; these are heuristic leads, not validated exploits). Explain supported source observations. ORION renders credential pattern matches separately. No credential was authenticated during this review." + extra_instructions + " " + json.dumps({"commit_sha": repository_source.sha, "files_scanned": len(coverage.get("files_scanned", [])), "files_skipped": len(coverage.get("files_skipped", [])), "limitations": coverage.get("limitations", []), "lockfile_directories": package_lock_dirs, "excluded_workflow_findings": excluded_workflow_count, "findings": review_leads[:15], "additional_findings": max(0, len(review_leads) - 15)})})
+                    prior_lead_paths = [
+                        str(f["path"])
+                        for f in (review_leads if (exclude_workflows or (fix_intent and not allow_workflow_edits)) else leads)[:5]
                     ]
-                    prior_lead_paths = manifest_paths + prior_lead_paths
-                prior_paths = prior_lead_paths + prior_paths
-            candidates = source_candidates([f["path"] for f in tree["files"]], user_prompt, prior_paths)
-            read_count = 0
-            for candidate in candidates[:8]:
-                arguments = {"path": candidate, "limit": 2000}
-                output, evidence = await self._tracked_tool(sandbox_id, "github_read_file", arguments, execution_mode=mode, policy=policy, repository_source=repository_source)
-                evidence["initiator"] = "preflight"
-                recorded_tool_calls.append(evidence)
-                call_id = f"preflight_{len(recorded_tool_calls)}"
-                messages.append({"role": "assistant", "content": "", "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "github_read_file", "arguments": json.dumps(arguments)}}]})
-                messages.append({"role": "tool", "name": "github_read_file", "tool_call_id": call_id, "content": output})
-                if evidence.get("source_file") and evidence.get("status") == "ok":
-                    read_count += 1
-                if read_count >= (3 if (security_request or fix_intent) else 1):
-                    break
-            if not read_count:
-                errors = [c.get("error") for c in recorded_tool_calls if c.get("error")]
-                raise RepositorySourceError("SOURCE_INSPECTION_FAILED", "No readable source was retrieved. Analysis has not completed.", 502, failures=errors)
-            messages.append({"role": "user", "content": "Answer the original request using the recorded source evidence. Cite implementation paths and line ranges for findings. Read further with offset/limit when next_offset is present. Do not infer whole-repository safety from sample reads or zero search matches. Distinguish potential findings from confirmed exploits; tests are not run unless a verification tool says so."})
+                    if package_lock_dirs and dependency_intent:
+                        tree_paths = {f["path"] for f in tree["files"]}
+                        manifest_paths = [
+                            ("package.json" if d == "." else f"{d}/package.json")
+                            for d in package_lock_dirs
+                            if ("package.json" if d == "." else f"{d}/package.json") in tree_paths
+                        ]
+                        prior_lead_paths = manifest_paths + prior_lead_paths
+                    prior_paths = prior_lead_paths + prior_paths
+                candidates = source_candidates([f["path"] for f in tree["files"]], user_prompt, prior_paths)
+                read_count = 0
+                for candidate in candidates[:8]:
+                    arguments = {"path": candidate, "limit": 2000}
+                    output, evidence = await self._tracked_tool(sandbox_id, "github_read_file", arguments, execution_mode=mode, policy=policy, repository_source=repository_source)
+                    evidence["initiator"] = "preflight"
+                    recorded_tool_calls.append(evidence)
+                    call_id = f"preflight_{len(recorded_tool_calls)}"
+                    messages.append({"role": "assistant", "content": "", "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "github_read_file", "arguments": json.dumps(arguments)}}]})
+                    messages.append({"role": "tool", "name": "github_read_file", "tool_call_id": call_id, "content": output})
+                    if evidence.get("source_file") and evidence.get("status") == "ok":
+                        read_count += 1
+                    if read_count >= (3 if (security_request or fix_intent) else 1):
+                        break
+                if not read_count:
+                    errors = [c.get("error") for c in recorded_tool_calls if c.get("error")]
+                    raise RepositorySourceError("SOURCE_INSPECTION_FAILED", "No readable source was retrieved. Analysis has not completed.", 502, failures=errors)
+                if scan_evidence is not None:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Answer the original request using the recorded scan and source evidence. "
+                                "Cite implementation paths and line ranges for findings. Read further with offset/limit when next_offset is present. "
+                                "Do not infer whole-repository safety from sample reads or zero search matches. "
+                                "Distinguish potential findings from confirmed exploits; tests are not run unless a verification tool says so."
+                            ),
+                        }
+                    )
+                else:
+                    overview_paths = ", ".join(candidates[:40])
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Repository overview ({len(tree['files'])} files; top paths: {overview_paths}). "
+                                "A starter file was preloaded above so you already have verified repository access. "
+                                "Answer the user's actual question directly: if they are asking about overall repository health, whether anything is wrong, "
+                                "remaining issues, architecture, or files beyond the starter file, call `security_scan`, `search_code`, `github_file_tree`, "
+                                "or `github_read_file` to investigate before concluding instead of only summarizing the starter file. "
+                                "Cite exact paths and line ranges for observed code; tests are not run unless a verification tool says so."
+                            ),
+                        }
+                    )
+        else:
+            is_continuity_question = False
 
         turn = 0
         nudged_empty = False
@@ -1501,7 +1564,7 @@ class AgentExecutionRuntime:
                 turn_evidence["draft_pr_payload_encrypted"] = draft_pr_payload_encrypted
             last_verification = {**(last_verification or {}), **turn_evidence}
             paths = ", ".join(f"`{entry['path']}`" for entry in source_reads) or "none"
-            if not source_reads:
+            if not source_reads and not is_continuity_question:
                 final_content = "I couldn't inspect any readable source files from this repository yet, so I don't want to guess at findings before reading the code."
             elif re.search(r"\btests?\s+(?:all\s+)?pass(?:ed)?\b|\bverified successfully\b", final_content, re.I) and test_status != "passed":
                 final_content = "I finished reviewing the code, though I paused before confirming test verification because no full test run completed cleanly yet. You can review the inspected files and scan details above."

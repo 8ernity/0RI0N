@@ -74,6 +74,8 @@ def source_candidates(paths: list[str], prompt: str, previous: list[str]) -> lis
         value += sum(3 for term in terms if term in p_norm)
         if exclude_workflows and ".github/workflows/" in p_norm:
             value -= 30
+        if "alembic/versions/" in p_norm or "/migrations/" in p_norm or p_norm.startswith("migrations/"):
+            value -= 15
         value -= 25 if "test" in p_norm or p.endswith(".d.ts") else 0
         return -value, p
 

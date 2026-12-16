@@ -110,11 +110,34 @@ class OrchestrationEngine:
             await self._finalize_run(state, db)
             return state
 
-        # Lookup repo and workspace
+        # Lookup repo, workspace, and task owner for authorized memory retrieval
         repo_stmt = select(Repository).where(Repository.id == str(state.repo_id))
         r_res = await db.execute(repo_stmt)
         repo_row = r_res.scalar_one_or_none()
         repo_full_name = repo_row.full_name if repo_row else "org/repo"
+
+        historical_memory_block = ""
+        try:
+            from orion_api.services.memory_store import retrieve_authorized_context
+
+            task_row = (await db.execute(select(Task).where(Task.id == str(state.task_id)))).scalar_one_or_none()
+            task_user_id = getattr(task_row, "created_by", None)
+            task_query = f"{state.workflow_type.value}: {state.untrusted_input.get('title') or state.untrusted_input.get('summary') or repo_full_name}"
+            mem_ctx = await retrieve_authorized_context(
+                db,
+                task_query=task_query,
+                user_id=task_user_id,
+                workspace_id=repo_row.workspace_id if repo_row else None,
+                repo_id=str(state.repo_id),
+            )
+            historical_memory_block = mem_ctx.prompt_block
+            if historical_memory_block:
+                state.untrusted_input = {
+                    **state.untrusted_input,
+                    "historical_memory": historical_memory_block,
+                }
+        except Exception:
+            historical_memory_block = ""
 
         # Create Ephemeral Sandbox with a content-addressed runner image.
         sandbox_id = await self.sandbox.create(
@@ -170,7 +193,13 @@ class OrchestrationEngine:
                 purpose=f"Plan resolution for {state.workflow_type.value}",
                 schema_cls=ExecutionPlan,
                 trusted_instructions="You are an autonomous engineering agent. Produce a minimal, verified plan.",
-                untrusted_context=[{"base_sha": state.base_commit_sha, "input": state.untrusted_input}],
+                untrusted_context=[
+                    {
+                        "base_sha": state.base_commit_sha,
+                        "input": state.untrusted_input,
+                        **({"historical_memory": historical_memory_block} if historical_memory_block else {}),
+                    }
+                ],
                 run_id=str(state.run_id),
             )
             state.plan = plan
@@ -715,4 +744,147 @@ class OrchestrationEngine:
                 "result": state.result or {},
             },
         )
+        await self._enqueue_workflow_memory(state, db, workspace_id=ws_id, checks=checks)
         await db.commit()
+
+    async def _enqueue_workflow_memory(
+        self,
+        state: GraphState,
+        db: AsyncSession,
+        *,
+        workspace_id: str,
+        checks: list[dict[str, Any]],
+    ) -> None:
+        """Queues a sanitized engineering summary into the transactional memory outbox."""
+        try:
+            from orion_api.services.memory_store import (
+                enqueue_memory_sync_event,
+                record_authorized_skill_outcome,
+                resolve_authorized_intentions,
+            )
+            from orion_memory import MemoryEventType, MemoryScope
+
+            repo_row = (
+                await db.execute(select(Repository).where(Repository.id == str(state.repo_id)))
+            ).scalar_one_or_none()
+            repo_full_name = repo_row.full_name if repo_row else None
+            task_row = (await db.execute(select(Task).where(Task.id == str(state.task_id)))).scalar_one_or_none()
+            actor_user_id = getattr(task_row, "created_by", None)
+
+            verified_evidence = evidence_permits_delivery(state.executed_checks)
+            any_check_failed = any(
+                c.get("status") in ("failed", "timed_out") or (c.get("exit_code") not in (None, 0))
+                for c in checks
+            )
+            checks_summary = ", ".join(
+                f"{c.get('command', c.get('name', 'check'))}: {c.get('status', 'unknown')}"
+                for c in checks[:5]
+            )
+            failed_repair = (
+                state.status in (RunStatus.FAILED, RunStatus.BLOCKED)
+                and any_check_failed
+                and state.workflow_type
+                in (
+                    WorkflowType.CI_REPAIR,
+                    WorkflowType.SECURITY_REMEDIATION,
+                    WorkflowType.DEPENDENCY_UPDATE,
+                    WorkflowType.ISSUE_TO_PR,
+                )
+            )
+
+            if state.status == RunStatus.SUCCEEDED and verified_evidence:
+                if state.workflow_type == WorkflowType.CI_REPAIR:
+                    req_event = MemoryEventType.CI_FAILURE_RESOLVED
+                elif state.workflow_type == WorkflowType.SECURITY_REMEDIATION:
+                    req_event = MemoryEventType.SECURITY_FINDING_RESOLVED
+                else:
+                    req_event = MemoryEventType.REPAIR_VERIFIED
+            elif failed_repair:
+                req_event = MemoryEventType.REPAIR_FAILED
+            elif state.status == RunStatus.SUCCEEDED and state.workflow_type == WorkflowType.PR_REVIEW:
+                req_event = MemoryEventType.INVESTIGATION_COMPLETED
+            elif state.status == RunStatus.SUCCEEDED:
+                req_event = MemoryEventType.TASK_COMPLETED
+            elif state.status == RunStatus.BLOCKED:
+                req_event = MemoryEventType.INVESTIGATION_COMPLETED
+            else:
+                return
+
+            result_summary = str((state.result or {}).get("summary") or "")
+            summary = result_summary or (
+                f"Workflow {state.workflow_type.value} finished with status {state.status.value}."
+            )
+            files_changed = [
+                str(p) for p in ((state.result or {}).get("changed_files") or []) if isinstance(p, str)
+            ][:20]
+            evidence_payload = {
+                "tests_status": "passed" if (verified_evidence and state.status == RunStatus.SUCCEEDED) else ("failed" if any_check_failed else "not_run"),
+                "tests_passed": True if (verified_evidence and state.status == RunStatus.SUCCEEDED) else (False if any_check_failed else None),
+                "checks_passed": True if (verified_evidence and state.status == RunStatus.SUCCEEDED) else (False if any_check_failed else None),
+                "outcome": "verified" if (verified_evidence and state.status == RunStatus.SUCCEEDED) else state.status.value.lower(),
+                "verification_summary": checks_summary,
+            }
+
+            await enqueue_memory_sync_event(
+                db,
+                scope=MemoryScope.REPOSITORY,
+                owner_id=str(state.repo_id),
+                requested_event_type=req_event,
+                source_ref=f"run:{state.run_id}",
+                title=f"{state.workflow_type.value}: {state.status.value}",
+                summary=summary,
+                user_id=actor_user_id,
+                workspace_id=workspace_id,
+                repo_id=str(state.repo_id),
+                repository=repo_full_name,
+                root_cause=str((state.result or {}).get("root_cause") or state.error or ""),
+                resolution=str((state.result or {}).get("resolution") or (state.result or {}).get("pr_url") or ""),
+                verification=checks_summary,
+                files_changed=files_changed,
+                commit_sha=state.base_commit_sha,
+                evidence=evidence_payload,
+            )
+
+            matched_skill_ids = [
+                int(sid)
+                for sid in (state.untrusted_input.get("matched_skill_ids") or [])
+                if str(sid).isdigit()
+            ]
+            if state.status == RunStatus.SUCCEEDED and verified_evidence:
+                for sid in matched_skill_ids:
+                    await record_authorized_skill_outcome(
+                        db,
+                        repo_id=str(state.repo_id),
+                        skill_id=sid,
+                        helped=True,
+                        user_id=actor_user_id,
+                        workspace_id=workspace_id,
+                    )
+                kw_candidates: list[str] = [
+                    str(state.workflow_type.value),
+                    str(state.untrusted_input.get("check_name") or ""),
+                    str(state.untrusted_input.get("title") or ""),
+                    str((state.untrusted_input.get("verified_finding") or {}).get("rule_id") or ""),
+                    str((state.untrusted_input.get("verified_finding") or {}).get("title") or ""),
+                    str((state.untrusted_input.get("verified_finding") or {}).get("path") or ""),
+                ]
+                await resolve_authorized_intentions(
+                    db,
+                    repo_id=str(state.repo_id),
+                    keywords=kw_candidates,
+                    user_id=actor_user_id,
+                    workspace_id=workspace_id,
+                )
+            elif failed_repair:
+                for sid in matched_skill_ids:
+                    await record_authorized_skill_outcome(
+                        db,
+                        repo_id=str(state.repo_id),
+                        skill_id=sid,
+                        helped=False,
+                        user_id=actor_user_id,
+                        workspace_id=workspace_id,
+                    )
+        except Exception:
+            # Geniffy sync preparation must never abort run finalization.
+            return

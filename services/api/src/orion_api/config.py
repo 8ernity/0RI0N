@@ -198,6 +198,42 @@ class Settings(BaseSettings):
     enable_backups: bool = Field(default=False, alias="ENABLE_BACKUPS")
     enable_auto_merge: bool = Field(default=False, alias="ENABLE_AUTO_MERGE")
 
+    # Geniffy Persistent Engineering Memory
+    geniffy_enabled: bool = Field(default=False, alias="GENIFFY_ENABLED")
+    geniffy_api_key: str = Field(default="", alias="GENIFFY_API_KEY")
+    geniffy_environment: str = Field(default="staging", alias="GENIFFY_ENVIRONMENT")
+    geniffy_base_url: str | None = Field(default=None, alias="GENIFFY_BASE_URL")
+    geniffy_request_timeout_seconds: float = Field(
+        default=15.0, alias="GENIFFY_REQUEST_TIMEOUT_SECONDS"
+    )
+    geniffy_max_retries: int = Field(default=5, alias="GENIFFY_MAX_RETRIES")
+
+    @field_validator("geniffy_environment")
+    @classmethod
+    def _check_geniffy_environment(cls, value: str) -> str:
+        env = value.strip().lower()
+        if not env or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for ch in env):
+            raise ValueError("GENIFFY_ENVIRONMENT must contain only lowercase letters, digits, '-' or '_'.")
+        return env
+
+    @field_validator("geniffy_request_timeout_seconds")
+    @classmethod
+    def _check_geniffy_timeout(cls, value: float) -> float:
+        if value <= 0 or value > 120:
+            raise ValueError("GENIFFY_REQUEST_TIMEOUT_SECONDS must be between 0 and 120.")
+        return value
+
+    @field_validator("geniffy_max_retries")
+    @classmethod
+    def _check_geniffy_retries(cls, value: int) -> int:
+        if value < 0 or value > 20:
+            raise ValueError("GENIFFY_MAX_RETRIES must be between 0 and 20.")
+        return value
+
+    def geniffy_is_configured(self) -> bool:
+        """True only when Geniffy memory is enabled and backed by an API key."""
+        return bool(self.geniffy_enabled and (self.geniffy_api_key or "").strip())
+
     @field_validator("repair_verification")
     @classmethod
     def _check_repair_verification(cls, value: str) -> str:
@@ -259,6 +295,10 @@ class Settings(BaseSettings):
                         "CRITICAL: Sandbox execution in staging/production requires a pinned "
                         "SANDBOX_IMAGE_DIGEST (registry/image@sha256:<digest>)."
                     )
+            if self.geniffy_enabled and not (self.geniffy_api_key or "").strip():
+                raise ValueError(
+                    "CRITICAL: GENIFFY_API_KEY must be configured when GENIFFY_ENABLED=true in staging/production."
+                )
         return self
 
 

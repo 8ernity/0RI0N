@@ -4,6 +4,8 @@ import React, { Suspense, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   ArrowDown,
+  ArrowUpRight,
+  Brain,
   FolderGit2,
   GitCompare,
   GitPullRequest,
@@ -17,6 +19,7 @@ import {
   MessageRecord,
   ProviderInfo,
   RepositorySummary,
+  SessionHandoffPreview,
   SessionSummary,
 } from "../types/contracts";
 import { useSettingsTheme } from "../components/theme/ThemeProvider";
@@ -77,6 +80,13 @@ function OrionHomeContent() {
   }, [currentSessionId]);
   const [currentSession, setCurrentSession] = useState<SessionSummary | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
+  const [handingOff, setHandingOff] = useState(false);
+  const [handoffPreview, setHandoffPreview] = useState<{
+    sessionId: string;
+    geniffySynced: boolean;
+    syncError?: string | null;
+    preview: SessionHandoffPreview;
+  } | null>(null);
   const sessionLoadVersion = useRef(0);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
 
@@ -161,6 +171,37 @@ function OrionHomeContent() {
       }
     } finally {
       if (version === sessionLoadVersion.current) setLoadingSession(false);
+    }
+  }
+
+  async function handleHandoffToFreshChat() {
+    if (!currentSessionId || handingOff || submitting || sendingMessage) return;
+    setHandingOff(true);
+    setError(null);
+    try {
+      const res = await api.handoffSession(currentSessionId);
+      setHandoffPreview({
+        sessionId: res.session.id,
+        geniffySynced: res.geniffy_synced,
+        syncError: res.sync_error,
+        preview: res.handoff_preview,
+      });
+      setCurrentSessionId(res.session.id);
+      setCurrentSession(res.session);
+      setMessages([]);
+      setChangesFor(null);
+      setPrompt("");
+      if (res.session.repo_id) {
+        setSelectedRepo(res.session.repo_id);
+      }
+      if (typeof window !== "undefined") {
+        window.history.pushState(null, "", `/?session=${encodeURIComponent(res.session.id)}`);
+        window.dispatchEvent(new CustomEvent("orion:session-created", { detail: res.session }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to create Geniffy handoff.");
+    } finally {
+      setHandingOff(false);
     }
   }
 
@@ -591,6 +632,26 @@ function OrionHomeContent() {
 
               <button
                 type="button"
+                onClick={() => void handleHandoffToFreshChat()}
+                disabled={handingOff || messages.length === 0 || submitting || sendingMessage}
+                className="inline-flex shrink-0 items-center whitespace-nowrap gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition hover:bg-[var(--orion-surface-hover)] cursor-pointer disabled:opacity-45"
+                style={{
+                  backgroundColor: "var(--orion-surface)",
+                  borderColor: "var(--orion-border)",
+                  color: "var(--orion-text-secondary)",
+                }}
+                title="Save summary to Geniffy and continue in a clean fresh chat"
+              >
+                {handingOff ? (
+                  <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" style={{ color: "var(--orion-accent)" }} />
+                ) : (
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--orion-accent)" }} />
+                )}
+                <span>{handingOff ? "Handing off…" : "Continue Fresh"}</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => (showChanges ? setChangesFor(null) : openChanges())}
                 aria-pressed={showChanges}
                 className="inline-flex shrink-0 items-center whitespace-nowrap gap-1.5 rounded-lg border px-2.5 py-1 text-[12px] transition hover:bg-[var(--orion-surface-hover)] cursor-pointer"
@@ -632,6 +693,72 @@ function OrionHomeContent() {
               className="mx-auto w-full space-y-7"
               style={{ maxWidth: "var(--orion-chat-max-w)" }}
             >
+              {currentSession?.parent_session_id && (
+                <div className="space-y-3 pt-1">
+                  <div className="flex items-center gap-3 text-xs" style={{ color: "var(--orion-text-secondary)" }}>
+                    <div className="h-px flex-1" style={{ backgroundColor: "var(--orion-border)" }} />
+                    <button
+                      type="button"
+                      onClick={() => void loadSession(currentSession.parent_session_id!)}
+                      className="inline-flex items-center gap-1.5 transition hover:opacity-85 cursor-pointer"
+                      title="Open previous conversation"
+                    >
+                      <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                      <span>Continued from</span>
+                      <span
+                        className="underline underline-offset-2 font-medium"
+                        style={{ color: "var(--orion-accent)" }}
+                      >
+                        {currentSession.parent_session_title || "your past chat"}
+                      </span>
+                    </button>
+                    <div className="h-px flex-1" style={{ backgroundColor: "var(--orion-border)" }} />
+                  </div>
+
+                  {messages.length === 0 && (
+                    <div
+                      className="rounded-xl border px-4 py-3 text-xs space-y-2"
+                      style={{
+                        backgroundColor: "var(--orion-surface)",
+                        borderColor: "var(--orion-border)",
+                        color: "var(--orion-text-secondary)",
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--orion-text)" }}>
+                          <Brain className="h-3.5 w-3.5" style={{ color: "var(--orion-accent)" }} />
+                          <span>
+                            {currentSession.handoff_source_id || handoffPreview?.geniffySynced
+                              ? "Geniffy handoff context ready for this fresh chat"
+                              : "Fresh continuation started (Geniffy sync queued)"}
+                          </span>
+                        </span>
+                        {currentSession.handoff_source_id && (
+                          <span className="font-mono text-[10px] opacity-80">
+                            Source: {currentSession.handoff_source_id.slice(0, 10)}
+                          </span>
+                        )}
+                      </div>
+                      {handoffPreview?.sessionId === currentSession.id && (
+                        <div className="space-y-1 text-[11.5px] leading-relaxed">
+                          <div>
+                            <strong style={{ color: "var(--orion-text)" }}>Next:</strong> {handoffPreview.preview.next_steps}
+                          </div>
+                          {handoffPreview.syncError && (
+                            <div className="text-amber-300">{handoffPreview.syncError}</div>
+                          )}
+                        </div>
+                      )}
+                      {!(handoffPreview?.sessionId === currentSession.id) && (
+                        <div>
+                          Ask your next question below — ORION will retrieve the handoff from Geniffy without reloading old conversation noise.
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {messages.map((m) => (
                 <div key={m.id} data-message-id={m.id}>
                 <ConversationMessage

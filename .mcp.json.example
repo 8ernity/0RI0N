@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "geniffy": {
+      "type": "http",
+      "url": "https://api.geniffy.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GENIFFY_PROJECT_MCP_KEY}"
+      }
+    }
+  }
+}

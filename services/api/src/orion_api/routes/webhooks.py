@@ -333,6 +333,45 @@ async def github_webhook_endpoint(
         head_sha = "0" * 40
         objective = f"Synchronize GitHub {x_github_event} #{source_id}"
 
+    elif x_github_event == "pull_request" and action == "closed":
+        pr = payload.get("pull_request", {})
+        if pr.get("merged") and github_repo_id:
+            try:
+                from orion_api.services.memory_store import enqueue_memory_sync_event
+                from orion_memory import MemoryEventType, MemoryScope
+
+                merged_repo = (
+                    await db.execute(select(Repository).where(Repository.github_repo_id == github_repo_id))
+                ).scalar_one_or_none()
+                if merged_repo is not None:
+                    pr_num = pr.get("number", "")
+                    pr_title = str(pr.get("title") or f"Pull request #{pr_num}")
+                    merge_sha = str(pr.get("merge_commit_sha") or pr.get("head", {}).get("sha") or "")
+                    await enqueue_memory_sync_event(
+                        db,
+                        scope=MemoryScope.REPOSITORY,
+                        owner_id=merged_repo.id,
+                        requested_event_type=MemoryEventType.PULL_REQUEST_MERGED,
+                        source_ref=f"pr:{pr_num}:merged",
+                        title=f"Merged PR #{pr_num}: {pr_title[:100]}",
+                        summary=f"Pull request #{pr_num} ({pr_title}) was merged into {pr.get('base', {}).get('ref', merged_repo.default_branch)}.",
+                        workspace_id=merged_repo.workspace_id,
+                        repo_id=merged_repo.id,
+                        repository=merged_repo.full_name,
+                        commit_sha=merge_sha or None,
+                        evidence={"pr_merged": True, "outcome": "merged"},
+                    )
+                    await db.commit()
+            except Exception:
+                pass
+        return WebhookIntakeResult(
+            accepted=True,
+            status_code=202,
+            reason="Pull request closed event processed",
+            delivery_id=x_github_delivery,
+            duplicate=False,
+        )
+
     # If event does not map to an enabled workflow, acknowledge safely
     if not workflow_type or not github_repo_id:
         return WebhookIntakeResult(

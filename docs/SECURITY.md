@@ -274,4 +274,13 @@ Following a comprehensive audit of ORION's execution plane, the following mandat
 | **OR-23** PKCE OAuth Account Linking | Code interception in user OAuth | `services/api/src/orion_api/routes/github_auth.py` | `test_github_oauth_start_and_pkce`, `test_github_oauth_callback_validation` |
 | **OR-24** Secret Scrubbing in Diff Commits | Accidental secret commits in Draft PR | `services/orchestrator/src/orion_orchestrator/engine.py` | `test_secret_redaction_patterns` |
 | **OR-25** Real Diff Commit & No Synthetic Fallbacks | Synthetic `calculator.py` pushed to user repos | `services/orchestrator/src/orion_orchestrator/engine.py`, `ci_repair.py` | `test_workflow_ci_repair.py`, `test_workflow_issue_to_pr.py` |
+| **OR-26** Geniffy Memory Isolation, Sanitization & Prompt Framing | Cross-tenant memory leakage, secret uploads, memory prompt injection | `services/memory/src/orion_memory/`, `services/api/src/orion_api/routes/memory.py` | `tests/unit/test_memory_service.py`, `tests/integration/test_memory_api_and_e2e.py` |
+
+## 18. Persistent Memory Security Model (Geniffy)
+
+- **Backend-Only Credentials:** `GENIFFY_API_KEY` is read strictly on backend API and Celery workers; it is redacted in logs (`gnf_...`) and never serialized in API responses, Next.js client bundles, or Tauri binaries.
+- **Server-Derived Space IDs & Live Authorization:** All Geniffy spaces (`[env_]user_<id>`, `[env_]workspace_<id>`, `[env_]repository_<id>`) are computed server-side from verified PostgreSQL IDs after validating current workspace membership and user ownership on every request. Revoking a user's workspace access immediately blocks both retrieval and inspection.
+- **Mandatory Pre-Upload Sanitization:** `orion_memory.sanitization` strips GitHub tokens, Geniffy keys, AI keys, private PEM blocks, database connection credentials, cookies/session tokens, `.env` dumps, and raw multi-line file dumps prior to writing `memory_sync_events` and again prior to SDK transmission.
+- **Untrusted Historical Framing:** Retrieved memories pass through directive filtering (`strip_prompt_injection_lines`) and are wrapped between `=== BEGIN HISTORICAL MEMORY (UNTRUSTED PAST CONTEXT) ===` and `=== END HISTORICAL MEMORY ===`. System policies, approval gates, and live repo verification always take precedence.
+- **Deletion Verification:** Scope deletions record `deletion_pending=True` first and only report success after Geniffy confirms `forget_space`; failures preserve retryable state and audit records.
 

@@ -83,6 +83,10 @@ celery_app.conf.beat_schedule = {
         "task": "orion.report_ci",
         "schedule": 120.0,
     },
+    "sync-memory-every-30s": {
+        "task": "orion.sync_memory",
+        "schedule": 30.0,
+    },
 }
 
 
@@ -664,6 +668,9 @@ async def _publish_task_event(event_type: str, payload: dict[str, Any]) -> None:
         commit_sha = payload.get("commit_sha")
         delivery_id = payload.get("delivery_id")
         execute_security_scan.delay(str(repo_id), str(scan_type), commit_sha, delivery_id, payload.get("branch"), payload.get("scan_id"))
+    elif event_type == "memory.sync":
+        event_id = payload.get("memory_sync_event_id")
+        sync_memory_events.delay(str(event_id) if event_id else None)
     else:
         raise ValueError(f"UNKNOWN_OUTBOX_EVENT: no consumer for '{event_type}'")
 
@@ -720,3 +727,27 @@ def report_ci() -> int:
 def reconcile_monitoring_schedules() -> int:
     """Periodic task ensuring continuous security monitoring runs for enrolled repos."""
     return asyncio.run(_reconcile_monitoring_schedules_async())
+
+
+async def run_sync_memory_async(event_id: str | None = None) -> dict[str, int]:
+    """Processes pending or due Geniffy memory synchronization events."""
+    from orion_api.services.memory_store import process_pending_memory_sync_events
+
+    async with get_db_context() as db:
+        return await process_pending_memory_sync_events(
+            db,
+            limit=25,
+            event_id=event_id or None,
+        )
+
+
+@celery_app.task(name="orion.sync_memory", bind=True, max_retries=5)
+def sync_memory_events(self: Any, event_id: str | None = None) -> dict[str, int]:
+    """Celery task synchronizing outbox-backed engineering memories to Geniffy."""
+    try:
+        return asyncio.run(run_sync_memory_async(event_id))
+    except Exception as exc:
+        logger.warning("Geniffy memory sync task encountered transient error: %s", exc)
+        retries = int(getattr(getattr(self, "request", None), "retries", 0) or 0)
+        countdown = min(300, 30 * (2**retries))
+        raise self.retry(exc=exc, countdown=countdown) from exc

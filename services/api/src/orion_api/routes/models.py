@@ -15,7 +15,10 @@ from orion_api.auth.dependencies import get_current_user, get_user_workspace_ids
 from orion_api.config import get_settings
 from orion_api.db.models import AuditEvent, ProviderCredential, User, WorkspaceMember
 from orion_api.db.session import get_db
-from orion_api.services.provider_credentials import load_workspace_provider_credentials
+from orion_api.services.provider_credentials import (
+    decrypt_provider_credential_rows,
+    load_workspace_provider_credentials,
+)
 from orion_contracts.models import UserRole
 from orion_orchestrator.providers.base import ModelProviderError
 from orion_orchestrator.providers.catalog import (
@@ -149,7 +152,9 @@ async def list_providers(
         ]
         if cold_specs:
             try:
-                ws_creds = await load_workspace_provider_credentials(db, sorted(target_ws_ids)[0])
+                primary_ws = sorted(target_ws_ids)[0]
+                ws_rows = [r for r in cred_rows.values() if r.workspace_id == primary_ws]
+                ws_creds = decrypt_provider_credential_rows(ws_rows, primary_ws)
                 temp_reg = build_workspace_registry(ws_creds)
 
                 async def _warm_one(spec_obj: Any) -> None:
@@ -159,7 +164,7 @@ async def list_providers(
                         cache_discovered_models(spec_obj.provider_id, scope_key, static_ids)
                         return
                     try:
-                        live = await asyncio.wait_for(adapter.fetch_remote_models(), timeout=3.0)
+                        live = await asyncio.wait_for(adapter.fetch_remote_models(), timeout=1.5)
                         merged = list(dict.fromkeys([*live, *static_ids]))
                         cache_discovered_models(spec_obj.provider_id, scope_key, merged)
                     except Exception:

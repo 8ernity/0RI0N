@@ -231,3 +231,16 @@ Response: `status` (`ok|denied|needs_approval|error|timeout`), `evidence_artifac
 2. **Deterministic Verification:** No patch is marked verified unless `exit_code == 0` is returned by the verification runner.
 3. **Draft PRs Only:** Autonomous direct commits to default branches or direct merges are strictly prohibited in V1.
 4. **Single Launcher:** Complete development environment is launched via a single Windows batch script (`start.bat`).
+
+---
+
+## 9. Persistent Engineering Memory Architecture (Geniffy)
+
+ORION optionally integrates **Geniffy** (`services/memory/src/orion_memory`) as an asynchronous, non-blocking long-term semantic memory layer while keeping **PostgreSQL authoritative**:
+
+- **Three Server-Isolated Scopes:**
+  - `user_<id>` (`[env_]user_<user_id>`): personal engineering preferences and workflows.
+  - `workspace_<id>` (`[env_]workspace_<workspace_id>`): shared workspace conventions and architecture decisions.
+  - `repository_<id>` (`[env_]repository_<repo_id>`): highest-priority repository investigations, verified fixes, failed attempts, and CI/PR outcomes.
+- **Central Provider-Independent Orchestration:** Both `OrchestrationEngine.run_workflow` and `AgentExecutionRuntime.run_turn` retrieve bounded, prompt-injection-filtered historical context before agent reasoning regardless of which AI provider is active.
+- **Transactional Outbox Sync:** Engineering outcomes are stored atomically in PostgreSQL (`memory_sync_events` + `outbox_events`) and dispatched asynchronously by Celery (`orion.sync_memory`) or `EmbeddedWorker`, never blocking agent execution or failing tasks if Geniffy is unavailable.

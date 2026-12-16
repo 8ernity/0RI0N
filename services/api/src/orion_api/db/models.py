@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     String,
@@ -393,6 +394,11 @@ class Session(Base):
     status: Mapped[str] = mapped_column(String(50), default="active", nullable=False, index=True)
     sandbox_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     pinned_commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    parent_session_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    parent_session_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    handoff_source_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
@@ -560,6 +566,12 @@ class VulnerabilityFinding(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     resolved_commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    triage_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    triaged_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id"), nullable=True
+    )
+    triaged_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    triage_memory_source_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     github_alert_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     github_alert_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
@@ -750,4 +762,96 @@ class TerminalSessionRecord(Base):
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
     closed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class MemoryConfiguration(Base):
+    """Per-scope configuration and external Geniffy space mapping (PostgreSQL authoritative)."""
+
+    __tablename__ = "memory_configurations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    scope: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    owner_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    workspace_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    repo_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("repositories.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    space_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    auto_retrieve: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    auto_save: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    approval_policy: Mapped[str] = mapped_column(
+        String(40), default="auto_verified_only", nullable=False
+    )
+    retention_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    config_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    last_retrieval_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    deletion_pending: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    deletion_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (UniqueConstraint("scope", "owner_id", name="uq_memory_config_scope_owner"),)
+
+
+class MemorySyncEvent(Base):
+    """Durable outbox-backed event queue for asynchronous Geniffy synchronization."""
+
+    __tablename__ = "memory_sync_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    scope: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    owner_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    workspace_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    repo_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    space_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    source_ref: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    sanitized_text: Mapped[str] = mapped_column(Text, nullable=False)
+    labels_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), default="PENDING", nullable=False, index=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_retry_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_source_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    last_attempted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        Index("ix_memory_sync_status_next_retry", "status", "next_retry_at"),
+    )
+
+
+class MemoryOperationAudit(Base):
+    """Audit trail for Geniffy memory settings, inspection, sync retries, export, and deletion."""
+
+    __tablename__ = "memory_operation_audits"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    workspace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    repo_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    scope: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    owner_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    operation: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 

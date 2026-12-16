@@ -21,6 +21,7 @@ import {
   ScanResponse,
   SecurityOverview,
   SessionChanges,
+  SessionHandoffResponse,
   SessionSummary,
   TaskDetail,
   TaskSummary,
@@ -29,8 +30,19 @@ import type {
   AccountProfile,
   AuditEventRecord,
   AuthSessionItem,
+  CrossAgentDemoResult,
   DeviceRegistrationItem,
   ExportJobSummary,
+  MemoryAuditItem,
+  MemoryDetailRecord,
+  MemoryInspectResponse,
+  MemoryScope,
+  MemoryScopeConfig,
+  MemorySkillsResponse,
+  MemoryStatusResponse,
+  MemorySyncEventItem,
+  MemoryTimelineResponse,
+  MemoryUsageResponse,
   NotificationPreferencesData,
   NotificationsListResponse,
   PreferencesEnvelope,
@@ -368,6 +380,18 @@ export class OrionApiClient {
       method: "DELETE",
     });
     if (!res.ok && res.status !== 204) throw new Error(`Failed to delete session: ${res.statusText}`);
+  }
+
+  async handoffSession(
+    sessionId: string,
+    payload?: { title?: string; next_steps?: string }
+  ): Promise<SessionHandoffResponse> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/sessions/${sessionId}/handoff`), {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to hand off conversation");
+    return res.json();
   }
 
   async listMessages(sessionId: string): Promise<MessageRecord[]> {
@@ -886,12 +910,21 @@ export class OrionApiClient {
     return res.json();
   }
 
-  async updateFindingStatus(repoId: string, findingId: string, status: string): Promise<Record<string, unknown>> {
+  async updateFindingStatus(
+    repoId: string,
+    findingId: string,
+    status: string,
+    reason?: string
+  ): Promise<Record<string, unknown>> {
     const res = await this.fetchAuth(
       this.resolveUrl(`/api/v1/repos/${repoId}/security/findings/${findingId}/status`),
       {
         method: "POST",
-        body: JSON.stringify({ status }),
+        body: JSON.stringify({
+          status,
+          reason: reason?.trim() || undefined,
+          remember_in_memory: true,
+        }),
       }
     );
     if (!res.ok) throw new Error(`Failed to update finding status: ${res.statusText}`);
@@ -1213,6 +1246,328 @@ export class OrionApiClient {
   async getReadiness(): Promise<{ status: string; dependencies: { name: string; status: string; details?: Record<string, unknown> }[] }> {
     const res = await this.fetchAuth(this.resolveUrl("/health/ready"));
     if (!res.ok) throw new Error("Failed to check readiness");
+    return res.json();
+  }
+
+  async getMemoryStatus(params?: { workspace_id?: string; repo_id?: string }): Promise<MemoryStatusResponse> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/memory/status", {
+        workspace_id: params?.workspace_id,
+        repo_id: params?.repo_id,
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load Geniffy memory status");
+    return res.json();
+  }
+
+  async updateMemorySettings(payload: {
+    scope: MemoryScope;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+    enabled?: boolean;
+    auto_retrieve?: boolean;
+    auto_save?: boolean;
+    approval_policy?: "auto_verified_only" | "auto_all_sanitized" | "manual_approval";
+    retention_days?: number | null;
+  }): Promise<MemoryScopeConfig> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/settings"), {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to save memory settings");
+    return res.json();
+  }
+
+  async inspectMemoryScope(params: {
+    scope: MemoryScope;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+    q?: string;
+    limit?: number;
+    cursor?: number;
+  }): Promise<MemoryInspectResponse> {
+    const endpoint =
+      params.scope === "user"
+        ? "/api/v1/memory/user"
+        : params.scope === "workspace"
+          ? "/api/v1/memory/workspace"
+          : "/api/v1/memory/repository";
+    const res = await this.fetchAuth(
+      this.resolveUrl(endpoint, {
+        workspace_id: params.workspace_id || undefined,
+        repo_id: params.repo_id || undefined,
+        q: params.q || undefined,
+        limit: params.limit ? String(params.limit) : undefined,
+        cursor: params.cursor ? String(params.cursor) : undefined,
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to inspect memory space");
+    return res.json();
+  }
+
+  async correctMemoryItem(
+    scope: MemoryScope,
+    memoryId: number,
+    payload: { text: string; workspace_id?: string | null; repo_id?: string | null }
+  ): Promise<{ status: string; memory_id: number }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl(`/api/v1/memory/${scope}/items/${memoryId}`),
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to update memory item");
+    return res.json();
+  }
+
+  async deleteMemoryItem(
+    scope: MemoryScope,
+    memoryId: number,
+    params?: { workspace_id?: string | null; repo_id?: string | null }
+  ): Promise<{ status: string; memory_id: number }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl(`/api/v1/memory/${scope}/items/${memoryId}`, {
+        workspace_id: params?.workspace_id || undefined,
+        repo_id: params?.repo_id || undefined,
+      }),
+      { method: "DELETE" }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to delete memory item");
+    return res.json();
+  }
+
+  async listMemorySync(params?: {
+    workspace_id?: string;
+    repo_id?: string;
+    status?: string;
+    limit?: number;
+  }): Promise<{ events: MemorySyncEventItem[]; audits: MemoryAuditItem[] }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/memory/sync", {
+        workspace_id: params?.workspace_id,
+        repo_id: params?.repo_id,
+        status: params?.status,
+        limit: params?.limit ? String(params.limit) : undefined,
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load memory synchronization history");
+    return res.json();
+  }
+
+  async retryMemorySync(payload: {
+    event_ids?: string[];
+    workspace_id?: string | null;
+    repo_id?: string | null;
+    dispatch_now?: boolean;
+    wait_for_indexing?: boolean;
+  }): Promise<{ requeued: number; dispatch?: Record<string, number> | null }> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/sync/retry"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to retry memory synchronization");
+    return res.json();
+  }
+
+  async fetchMemoryItem(
+    scope: MemoryScope,
+    memoryId: number,
+    params?: { workspace_id?: string | null; repo_id?: string | null }
+  ): Promise<MemoryDetailRecord> {
+    const res = await this.fetchAuth(
+      this.resolveUrl(`/api/v1/memory/${scope}/items/${memoryId}`, {
+        workspace_id: params?.workspace_id || undefined,
+        repo_id: params?.repo_id || undefined,
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to fetch memory detail");
+    return res.json();
+  }
+
+  async askMemoryQuestion(payload: {
+    scope: MemoryScope;
+    question: string;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+  }): Promise<{ scope: MemoryScope; space_id: string; answer: string; sources: Array<Record<string, unknown>> }> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/ask"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to query Geniffy memory");
+    return res.json();
+  }
+
+  async createSessionHandoff(payload: {
+    repo_id: string;
+    workspace_id?: string | null;
+    session_id?: string | null;
+    branch?: string;
+    commit_sha?: string | null;
+    done: string;
+    next_steps: string;
+    broken?: string;
+    failed_approaches?: string;
+    verified_knowledge: string;
+    files_changed?: string[];
+    evidence?: string;
+    verified?: boolean | null;
+    dispatch_now?: boolean;
+    wait_for_indexing?: boolean;
+  }): Promise<{
+    event_id: string;
+    status: string;
+    space_id: string;
+    external_source_id?: string | null;
+    last_error?: string | null;
+  }> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/handoff"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to save session handoff");
+    return res.json();
+  }
+
+  async runCrossAgentDemo(payload: {
+    repo_id: string;
+    workspace_id?: string | null;
+    issue_title?: string;
+    wait_for_indexing?: boolean;
+  }): Promise<CrossAgentDemoResult> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/demo/cross-agent"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Cross-agent continuity demo failed");
+    return res.json();
+  }
+
+  async getMemoryUsage(): Promise<MemoryUsageResponse> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/usage"));
+    if (!res.ok) await this.throwError(res, "Failed to load Geniffy usage");
+    return res.json();
+  }
+
+  async exportMemoryScope(payload: {
+    scope: MemoryScope;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+  }): Promise<{ scope: MemoryScope; owner_id: string; exported_at: string; data: Record<string, unknown> }> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/export"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to export memories");
+    return res.json();
+  }
+
+  async deleteMemoryScope(
+    scope: MemoryScope,
+    payload: { confirmation: string; workspace_id?: string | null; repo_id?: string | null }
+  ): Promise<{ status: string; scope: MemoryScope; owner_id: string }> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/memory/${scope}`), {
+      method: "DELETE",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to delete memory scope");
+    return res.json();
+  }
+
+  async listMemorySkills(params: {
+    scope: MemoryScope;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+    limit?: number;
+  }): Promise<MemorySkillsResponse> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/memory/skills", {
+        scope: params.scope,
+        workspace_id: params.workspace_id || undefined,
+        repo_id: params.repo_id || undefined,
+        limit: String(params.limit ?? 50),
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load Geniffy skills");
+    return res.json();
+  }
+
+  async recordMemorySkillOutcome(
+    skillId: number,
+    payload: {
+      scope: MemoryScope;
+      workspace_id?: string | null;
+      repo_id?: string | null;
+      helped: boolean;
+    }
+  ): Promise<{ status: string; skill_id: number; helped: boolean; result: Record<string, unknown> }> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/memory/skills/${skillId}/outcome`), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to record skill outcome");
+    return res.json();
+  }
+
+  async retireMemorySkill(
+    skillId: number,
+    payload: { scope: MemoryScope; workspace_id?: string | null; repo_id?: string | null }
+  ): Promise<{ status: string; skill_id: number; result: Record<string, unknown> }> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/memory/skills/${skillId}/retire`), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to retire skill");
+    return res.json();
+  }
+
+  async restoreMemorySkill(
+    skillId: number,
+    payload: { scope: MemoryScope; workspace_id?: string | null; repo_id?: string | null }
+  ): Promise<{ status: string; skill_id: number; result: Record<string, unknown> }> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/memory/skills/${skillId}/restore`), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to restore skill");
+    return res.json();
+  }
+
+  async getMemoryTimeline(params: {
+    scope: MemoryScope;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+    intention_status?: "open" | "done" | "all";
+    limit?: number;
+  }): Promise<MemoryTimelineResponse> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/memory/timeline", {
+        scope: params.scope,
+        workspace_id: params.workspace_id || undefined,
+        repo_id: params.repo_id || undefined,
+        intention_status: params.intention_status || "open",
+        limit: String(params.limit ?? 25),
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load memory timeline");
+    return res.json();
+  }
+
+  async updateMemoryIntention(
+    intentionId: number,
+    payload: {
+      scope: MemoryScope;
+      workspace_id?: string | null;
+      repo_id?: string | null;
+      status: "done" | "open" | "dismissed";
+    }
+  ): Promise<{ status: string; intention_id: number; result: Record<string, unknown> }> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/memory/intentions/${intentionId}`), {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to update intention");
     return res.json();
   }
 }

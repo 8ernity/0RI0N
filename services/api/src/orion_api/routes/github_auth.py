@@ -49,6 +49,7 @@ from orion_api.services.github_setup_store import load_credentials
 from orion_contracts.models import UserRole
 from pydantic import BaseModel, Field
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
@@ -1222,7 +1223,7 @@ async def _bind_verified_installation(
     db.add(
         AuditEvent(
             workspace_id=setup.workspace_id,
-            repo_id="",
+            repo_id=None,
             actor_type="user",
             actor_id=user.id,
             action="github.installation_bound",
@@ -1236,11 +1237,23 @@ async def _bind_verified_installation(
     )
     try:
         await db.commit()
-    except Exception as exc:  # noqa: BLE001 - unique constraint race
+    except IntegrityError as exc:
         await db.rollback()
+        concurrent = await db.scalar(
+            select(Installation).where(Installation.github_installation_id == installation_id)
+        )
+        if concurrent is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="INSTALLATION_BIND_RACE: Installation was bound concurrently.",
+            ) from exc
+        logger.exception(
+            "Installation bind failed integrity constraint for github_installation_id=%s",
+            installation_id,
+        )
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="INSTALLATION_BIND_RACE: Installation was bound concurrently.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="INSTALLATION_BIND_FAILED: Database integrity check failed while binding installation.",
         ) from exc
     await db.refresh(bound)
     return bound
@@ -1578,7 +1591,7 @@ async def sync_installation_repositories(
     db.add(
         AuditEvent(
             workspace_id=inst.workspace_id,
-            repo_id="",
+            repo_id=None,
             actor_type="user",
             actor_id=current_user.id,
             action="github.repositories_synced",

@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15' and platform_python_implementation != 'PyPy'",
@@ -260,7 +260,7 @@ name = "cffi"
 version = "2.1.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pycparser", marker = "implementation_name != 'PyPy'" },
+    { name = "pycparser", marker = "(python_full_version < '3.15' and implementation_name != 'PyPy') or (implementation_name != 'PyPy' and platform_python_implementation != 'PyPy')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/9e/ef/008a1939e372c06329a3fce4279c02f328488f3526744906eeec3da7ad5f/cffi-2.1.1.tar.gz", hash = "sha256:dd31f52ea1086513bb9df30f8fcee9b8918323ae067a3d5b78bc826a000712be", size = 530807, upload-time = "2026-08-03T21:21:18.939Z" }
 wheels = [
@@ -622,6 +622,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/c9/53/f6fed628a0c3d6a284125a93f9145b02ecc2c394735a878b5ad9938c8e17/fastapi-0.162.2.tar.gz", hash = "sha256:9ebd2a69b579141315b2447d8e3f518e6fd909abd6c01cac5cc6b06d5c8841f4", size = 530366, upload-time = "2026-11-07T15:41:39.838Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d6/fb/0dc0f819163bc6b7f9e6802d7d0b1ac180fbbe4e75dbd10655c6a4d77796/fastapi-0.162.2-py3-none-any.whl", hash = "sha256:d0584f9662317e01140df94c64f4bed1d8b059fe35496e30c9c92f70e6e5ff15", size = 151671, upload-time = "2026-11-07T15:41:38.509Z" },
+]
+
+[[package]]
+name = "geniffy"
+version = "0.8.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a7/5f/9949aa95734045348940aea03f35301e2e57b2c092817ec1529face5b04c/geniffy-0.8.0.tar.gz", hash = "sha256:fa5f95c114fd64cde6b569eee3646b708afd665c873bcebb5e811f622e047f0a", size = 93155, upload-time = "2026-12-13T04:00:39.92Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b4/9e/fa1e246cecece412f23410f90e10db535aa9dd501517fda5e02ee2f036b7/geniffy-0.8.0-py3-none-any.whl", hash = "sha256:c694d82a7532b15a02998602a848d2243807477f92bedacb5c312959a379a06f", size = 54412, upload-time = "2026-12-13T04:00:38.766Z" },
 ]
 
 [[package]]
@@ -1218,6 +1230,7 @@ dependencies = [
     { name = "click" },
     { name = "cryptography" },
     { name = "fastapi" },
+    { name = "geniffy" },
     { name = "httpx" },
     { name = "pillow", marker = "sys_platform == 'win32'" },
     { name = "psycopg", extra = ["binary"] },
@@ -1250,6 +1263,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1.7" },
     { name = "cryptography", specifier = ">=51.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "geniffy", specifier = "==0.8.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.11.0" },
     { name = "pillow", marker = "sys_platform == 'win32'", specifier = ">=10.0.0" },

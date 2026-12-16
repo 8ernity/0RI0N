@@ -235,20 +235,22 @@ class SecurityService:
                     db.add(finding_rec)
 
                 recorded = existing or finding_rec
-                if (repo.enable_monitoring and (repo.monitoring_config_json or {}).get("auto_repair")
-                    and f.severity in {"critical", "high"} and not repair_ineligibility(repo, recorded)):
-                    await queue_finding_repair(db, repo, recorded, automatic=True)
+                is_suppressed = recorded.status in {"false_positive", "dismissed"}
+                if not is_suppressed:
+                    if (repo.enable_monitoring and (repo.monitoring_config_json or {}).get("auto_repair")
+                        and f.severity in {"critical", "high"} and not repair_ineligibility(repo, recorded)):
+                        await queue_finding_repair(db, repo, recorded, automatic=True)
 
-                # Count severities
-                sev = f.severity.lower()
-                if sev == "critical":
-                    critical_cnt += 1
-                elif sev == "high":
-                    high_cnt += 1
-                elif sev == "medium":
-                    medium_cnt += 1
-                else:
-                    low_cnt += 1
+                    # Count active (non-suppressed) severities so known false positives do not spam alerts
+                    sev = f.severity.lower()
+                    if sev == "critical":
+                        critical_cnt += 1
+                    elif sev == "high":
+                        high_cnt += 1
+                    elif sev == "medium":
+                        medium_cnt += 1
+                    else:
+                        low_cnt += 1
 
             # 7. Mark resolved findings that are no longer present
             open_findings_stmt = select(VulnerabilityFinding).where(
@@ -277,7 +279,7 @@ class SecurityService:
                 scan.status = "partial"
                 scan.error_message = "Some source files or GitHub alert sources could not be inspected; see scanner coverage. Existing findings from unavailable sources were preserved."
             scan.duration_seconds = duration
-            scan.findings_count = len(active_fingerprints)
+            scan.findings_count = critical_cnt + high_cnt + medium_cnt + low_cnt
             scan.critical_count = critical_cnt
             scan.high_count = high_cnt
             scan.medium_count = medium_cnt

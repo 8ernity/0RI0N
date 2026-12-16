@@ -49,6 +49,7 @@ export default function SecurityPolicyPage() {
   const [findings, setFindings] = useState<FindingResponse[]>([]);
   const [scans, setScans] = useState<ScanResponse[]>([]);
   const [selectedFinding, setSelectedFinding] = useState<FindingResponse | null>(null);
+  const [triageReasonInput, setTriageReasonInput] = useState("");
   const [remediationProposal, setRemediationProposal] = useState<RemediationProposalResponse | null>(null);
   const [remediationError, setRemediationError] = useState<string | null>(null);
   const [remediating, setRemediating] = useState(false);
@@ -255,6 +256,7 @@ export default function SecurityPolicyPage() {
 
   const handleSelectFinding = (finding: FindingResponse) => {
     setSelectedFinding(finding);
+    setTriageReasonInput(finding.triage_reason || "");
     if (selectedFinding?.id !== finding.id) {
       setRemediationProposal(null);
       setRemediationError(null);
@@ -312,12 +314,18 @@ export default function SecurityPolicyPage() {
   const handleStatusChange = async (findingId: string, newStatus: string) => {
     if (selectedRepo === "default") return;
     try {
-      await api.updateFindingStatus(selectedRepo, findingId, newStatus);
+      const res = await api.updateFindingStatus(selectedRepo, findingId, newStatus, triageReasonInput);
       await loadSecurityData(selectedRepo);
       if (selectedFinding && selectedFinding.id === findingId) {
-        setSelectedFinding({ ...selectedFinding, status: newStatus });
+        setSelectedFinding({
+          ...selectedFinding,
+          status: newStatus,
+          triage_reason: (res.triage_reason as string | undefined) ?? (triageReasonInput.trim() || selectedFinding.triage_reason),
+          triage_memory_source_id: (res.triage_memory_source_id as string | undefined) ?? selectedFinding.triage_memory_source_id,
+        });
       }
-      setMessage(`Finding status updated to '${newStatus}'.`);
+      const savedMem = res.memory_synced ? " and saved to Geniffy repository memory" : "";
+      setMessage(`Finding status updated to '${newStatus}'${savedMem}.`);
     } catch (err: unknown) {
       setMessage(`Failed to update status: ${(err as Error).message}`);
     }
@@ -932,34 +940,53 @@ export default function SecurityPolicyPage() {
               </button>
             )}
 
-            {/* Status triage actions */}
-            <div className="pt-2 border-t border-[#303030] flex items-center justify-between">
-              <span className="text-[11px] text-[#737373]">Triage Status:</span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={() => handleStatusChange(selectedFinding.id, "investigating")}
-                  className="px-2 py-1 rounded bg-[#262626] hover:bg-[#333333] text-[10px] text-[#D4D4D4]"
-                >
-                  Investigating
-                </button>
-                <button
-                  onClick={() => handleStatusChange(selectedFinding.id, "dismissed")}
-                  className="px-2 py-1 rounded bg-[#262626] hover:bg-[#333333] text-[10px] text-[#D4D4D4]"
-                >
-                  Dismiss
-                </button>
-                <button
-                  onClick={() => handleStatusChange(selectedFinding.id, "false_positive")}
-                  className="px-2 py-1 rounded bg-[#262626] hover:bg-[#333333] text-[10px] text-[#D4D4D4]"
-                >
-                  False Positive
-                </button>
-                <button
-                  onClick={() => handleStatusChange(selectedFinding.id, "resolved")}
-                  className="px-2 py-1 rounded bg-[#4CAF74]/20 hover:bg-[#4CAF74]/30 text-[10px] text-[#4CAF74]"
-                >
-                  Mark Resolved
-                </button>
+            {/* Status triage actions + Geniffy Security Triage Memory */}
+            <div className="pt-3 border-t border-[#303030] space-y-2.5">
+              {(selectedFinding.triage_reason || selectedFinding.triage_memory_source_id) && (
+                <div className="rounded-lg border border-[#2F5E3A] bg-[#1A2E20] px-3 py-2 text-[11px] text-[#4CAF74] space-y-0.5">
+                  <div className="font-semibold">
+                    Geniffy Security Memory {selectedFinding.triage_memory_source_id ? `(Source: ${selectedFinding.triage_memory_source_id.slice(0, 10)})` : ""}
+                  </div>
+                  {selectedFinding.triage_reason && (
+                    <div className="text-[#C7E8D0]">{selectedFinding.triage_reason}</div>
+                  )}
+                </div>
+              )}
+              <input
+                type="text"
+                value={triageReasonInput}
+                onChange={(e) => setTriageReasonInput(e.target.value)}
+                placeholder="Reason or fix note (saved to Geniffy to suppress false positives)..."
+                className="w-full rounded-lg bg-[#262626] border border-[#383838] px-2.5 py-1.5 text-[11px] text-[#F5F5F5] focus:outline-none"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#737373]">Triage &amp; Remember:</span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    onClick={() => handleStatusChange(selectedFinding.id, "investigating")}
+                    className="px-2 py-1 rounded bg-[#262626] hover:bg-[#333333] text-[10px] text-[#D4D4D4] cursor-pointer"
+                  >
+                    Investigating
+                  </button>
+                  <button
+                    onClick={() => handleStatusChange(selectedFinding.id, "dismissed")}
+                    className="px-2 py-1 rounded bg-[#262626] hover:bg-[#333333] text-[10px] text-[#D4D4D4] cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                  <button
+                    onClick={() => handleStatusChange(selectedFinding.id, "false_positive")}
+                    className="px-2 py-1 rounded bg-[#2A2315] hover:bg-[#382F1D] border border-[#54421B] text-[10px] text-[#E0A842] cursor-pointer"
+                  >
+                    False Positive
+                  </button>
+                  <button
+                    onClick={() => handleStatusChange(selectedFinding.id, "resolved")}
+                    className="px-2 py-1 rounded bg-[#4CAF74]/20 hover:bg-[#4CAF74]/30 text-[10px] text-[#4CAF74] cursor-pointer"
+                  >
+                    Mark Resolved
+                  </button>
+                </div>
               </div>
             </div>
           </div>

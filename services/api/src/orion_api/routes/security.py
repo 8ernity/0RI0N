@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -17,8 +18,14 @@ from orion_api.auth.dependencies import (
 from orion_api.db.models import Approval, Repository, SecurityScan, User, VulnerabilityFinding
 from orion_api.db.session import get_db
 from orion_api.services.finding_repair import queue_finding_repair
+from orion_api.services.memory_store import (
+    enqueue_memory_sync_event,
+    get_memory_service,
+    process_pending_memory_sync_events,
+)
 from orion_api.services.security_service import get_security_service
 from orion_contracts.models import ApprovalStatus, UserRole
+from orion_memory import MemoryEventType, MemoryScope
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,6 +68,44 @@ class FindingResponse(BaseModel):
     last_seen_at: str
     github_alert_id: str | None
     github_alert_url: str | None
+    triage_reason: str | None = None
+    triaged_at: str | None = None
+    triage_memory_source_id: str | None = None
+
+
+def _finding_response(f: VulnerabilityFinding) -> FindingResponse:
+    return FindingResponse(
+        id=f.id,
+        repo_id=f.repo_id,
+        workspace_id=f.workspace_id,
+        scan_id=f.scan_id,
+        commit_sha=f.commit_sha,
+        branch=f.branch,
+        category=f.category,
+        scanner=f.scanner,
+        fingerprint=f.fingerprint,
+        cwe=f.cwe,
+        cve=f.cve,
+        title=f.title,
+        description=f.description,
+        severity=f.severity,
+        confidence=f.confidence,
+        file_path=f.file_path,
+        line_start=f.line_start,
+        line_end=f.line_end,
+        sanitized_evidence=f.sanitized_evidence,
+        remediation_guidance=f.remediation_guidance,
+        ai_explanation=f.ai_explanation,
+        ai_proposed_patch=f.ai_proposed_patch,
+        status=f.status,
+        first_seen_at=f.first_seen_at.isoformat() if f.first_seen_at else "",
+        last_seen_at=f.last_seen_at.isoformat() if f.last_seen_at else "",
+        github_alert_id=f.github_alert_id,
+        github_alert_url=f.github_alert_url,
+        triage_reason=f.triage_reason,
+        triaged_at=f.triaged_at.isoformat() if f.triaged_at else None,
+        triage_memory_source_id=f.triage_memory_source_id,
+    )
 
 
 class ScanResponse(BaseModel):
@@ -84,6 +129,8 @@ class ScanResponse(BaseModel):
 
 class UpdateFindingStatusRequest(BaseModel):
     status: str = Field(description="open, investigating, resolved, dismissed, false_positive")
+    reason: str | None = Field(default=None, max_length=1000)
+    remember_in_memory: bool = True
 
 
 class MonitoringEnrollmentRequest(BaseModel):
@@ -217,38 +264,7 @@ async def list_repo_findings(
     res = await db.execute(stmt)
     findings = res.scalars().all()
 
-    return [
-        FindingResponse(
-            id=f.id,
-            repo_id=f.repo_id,
-            workspace_id=f.workspace_id,
-            scan_id=f.scan_id,
-            commit_sha=f.commit_sha,
-            branch=f.branch,
-            category=f.category,
-            scanner=f.scanner,
-            fingerprint=f.fingerprint,
-            cwe=f.cwe,
-            cve=f.cve,
-            title=f.title,
-            description=f.description,
-            severity=f.severity,
-            confidence=f.confidence,
-            file_path=f.file_path,
-            line_start=f.line_start,
-            line_end=f.line_end,
-            sanitized_evidence=f.sanitized_evidence,
-            remediation_guidance=f.remediation_guidance,
-            ai_explanation=f.ai_explanation,
-            ai_proposed_patch=f.ai_proposed_patch,
-            status=f.status,
-            first_seen_at=f.first_seen_at.isoformat() if f.first_seen_at else "",
-            last_seen_at=f.last_seen_at.isoformat() if f.last_seen_at else "",
-            github_alert_id=f.github_alert_id,
-            github_alert_url=f.github_alert_url,
-        )
-        for f in findings
-    ]
+    return [_finding_response(f) for f in findings]
 
 
 @router.get("/api/v1/repos/{repo_id}/security/findings/{finding_id}")
@@ -265,35 +281,7 @@ async def get_finding_detail(
 
     await verify_workspace_access(finding.workspace_id, user, db, min_role=UserRole.VIEWER)
 
-    return FindingResponse(
-        id=finding.id,
-        repo_id=finding.repo_id,
-        workspace_id=finding.workspace_id,
-        scan_id=finding.scan_id,
-        commit_sha=finding.commit_sha,
-        branch=finding.branch,
-        category=finding.category,
-        scanner=finding.scanner,
-        fingerprint=finding.fingerprint,
-        cwe=finding.cwe,
-        cve=finding.cve,
-        title=finding.title,
-        description=finding.description,
-        severity=finding.severity,
-        confidence=finding.confidence,
-        file_path=finding.file_path,
-        line_start=finding.line_start,
-        line_end=finding.line_end,
-        sanitized_evidence=finding.sanitized_evidence,
-        remediation_guidance=finding.remediation_guidance,
-        ai_explanation=finding.ai_explanation,
-        ai_proposed_patch=finding.ai_proposed_patch,
-        status=finding.status,
-        first_seen_at=finding.first_seen_at.isoformat() if finding.first_seen_at else "",
-        last_seen_at=finding.last_seen_at.isoformat() if finding.last_seen_at else "",
-        github_alert_id=finding.github_alert_id,
-        github_alert_url=finding.github_alert_url,
-    )
+    return _finding_response(finding)
 
 
 @router.post("/api/v1/repos/{repo_id}/security/scan")
@@ -404,9 +392,89 @@ async def update_finding_status(
 
     await verify_workspace_access(finding.workspace_id, user, db, min_role=UserRole.MAINTAINER)
 
+    now = datetime.utcnow()
+    clean_reason = body.reason.strip() if body.reason and body.reason.strip() else None
     finding.status = body.status
+    finding.triage_reason = clean_reason if clean_reason is not None else finding.triage_reason
+    finding.triaged_by = user.id
+    finding.triaged_at = now
+    if body.status == "resolved":
+        finding.resolved_at = now
+
+    memory_synced = False
+    if body.remember_in_memory and body.status in {"false_positive", "resolved", "dismissed"}:
+        repo = await db.get(Repository, repo_id)
+        repo_name = repo.full_name if repo else repo_id
+        loc = f"{finding.file_path}:{finding.line_start}" if finding.line_start else finding.file_path
+        is_fp = body.status == "false_positive"
+        label_prefix = "Known False Positive" if is_fp else ("Verified Security Fix" if body.status == "resolved" else "Dismissed Security Finding")
+        reason_text = clean_reason or finding.triage_reason or (
+            "Maintainer marked finding as false positive; future scans suppress alerts unless fingerprint changes."
+            if is_fp
+            else "Maintainer marked finding as resolved/verified."
+        )
+        svc = get_memory_service()
+        ev = await enqueue_memory_sync_event(
+            db,
+            scope=MemoryScope.REPOSITORY,
+            owner_id=repo_id,
+            requested_event_type=MemoryEventType.SECURITY_FINDING_RESOLVED,
+            source_ref=f"finding:{finding.id}:{body.status}",
+            title=f"[{label_prefix}] {finding.title} ({loc})"[:160],
+            summary=(
+                f"Finding '{finding.title}' ({finding.severity}, scanner={finding.scanner}, "
+                f"fingerprint={finding.fingerprint}) at {loc} was triaged as {body.status}. "
+                f"Reason: {reason_text}"
+            ),
+            user_id=user.id,
+            workspace_id=finding.workspace_id,
+            repo_id=repo_id,
+            repository=repo_name,
+            root_cause=f"{finding.cwe or finding.cve or finding.category}: {finding.description[:300]}",
+            resolution=reason_text,
+            verification=(
+                "Confirmed maintainer triage"
+                if (body.status == "resolved" or clean_reason)
+                else "Maintainer dismissal without explicit evidence"
+            ),
+            files_changed=[finding.file_path] if finding.file_path else None,
+            commit_sha=finding.commit_sha,
+            evidence={
+                "tests_status": "passed" if (body.status == "resolved" or (is_fp and bool(clean_reason))) else "unverified",
+                "triage_status": body.status,
+                "fingerprint": finding.fingerprint,
+            },
+            extra_labels={
+                "triage_status": body.status,
+                "fingerprint": finding.fingerprint[:32],
+                "scanner": finding.scanner[:32],
+            },
+            memory_service=svc,
+        )
+        if ev is not None and svc.client.enabled:
+            try:
+                await process_pending_memory_sync_events(
+                    db,
+                    limit=3,
+                    event_id=ev.id,
+                    memory_service=svc,
+                    wait_for_indexing=False,
+                )
+                await db.refresh(ev)
+                if ev.status == "SYNCED":
+                    memory_synced = True
+                    finding.triage_memory_source_id = ev.external_source_id
+            except Exception as exc:
+                logger.warning("Security triage Geniffy sync deferred: %s", exc)
+
     await db.commit()
-    return {"finding_id": finding.id, "status": finding.status}
+    return {
+        "finding_id": finding.id,
+        "status": finding.status,
+        "triage_reason": finding.triage_reason,
+        "triage_memory_source_id": finding.triage_memory_source_id,
+        "memory_synced": memory_synced,
+    }
 
 
 @router.post("/api/v1/repos/{repo_id}/security/findings/{finding_id}/remediate")

@@ -50,6 +50,7 @@ class EmbeddedWorker:
         heartbeat_interval: float = 10.0,
         installation_interval: float = 900.0,
         ci_interval: float = 120.0,
+        memory_interval: float = 30.0,
     ) -> None:
         self._steps: dict[str, tuple[Callable[[], Awaitable[object]], float]] = {
             "heartbeat": (self.heartbeat_once, heartbeat_interval),
@@ -57,6 +58,7 @@ class EmbeddedWorker:
             "installations": (self.refresh_installations_once, installation_interval),
             "dispatch": (self.dispatch_once, dispatch_interval),
             "ci": (self.report_ci_once, ci_interval),
+            "memory": (self.sync_memory_once, memory_interval),
             "reap": (self.reap_once, reap_interval),
             # Runs immediately at startup, which queues any scan missed while the PC was off.
             "reconcile": (self.reconcile_once, reconcile_interval),
@@ -139,6 +141,12 @@ class EmbeddedWorker:
         async with get_db_context() as db:
             return await report_pending_ci(db)
 
+    async def sync_memory_once(self, event_id: str | None = None) -> dict[str, int]:
+        from orion_api.services.memory_store import process_pending_memory_sync_events
+
+        async with get_db_context() as db:
+            return await process_pending_memory_sync_events(db, limit=25, event_id=event_id)
+
     async def _publish(self, event_type: str, payload: dict[str, Any]) -> None:
         """Outbox broker callable: starts the job and acknowledges, like Celery's ``.delay``."""
         if event_type == "task.dispatched":
@@ -161,8 +169,17 @@ class EmbeddedWorker:
                 ),
                 f"scan-{payload.get('scan_id') or repo_id}",
             )
+        elif event_type == "memory.sync":
+            ev_id = payload.get("memory_sync_event_id")
+            self._spawn(self._run_memory_sync(str(ev_id) if ev_id else None), f"mem-{ev_id or 'batch'}")
         else:
             raise ValueError(f"UNKNOWN_OUTBOX_EVENT: no consumer for '{event_type}'")
+
+    async def _run_memory_sync(self, event_id: str | None) -> None:
+        try:
+            await self.sync_memory_once(event_id=event_id)
+        except Exception:
+            logger.exception("Embedded memory sync failed")
 
     def _spawn(self, coroutine: Coroutine[Any, Any, None], name: str) -> None:
         job = asyncio.create_task(coroutine, name=name)

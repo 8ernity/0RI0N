@@ -49,6 +49,18 @@ def test_source_selection_prefers_implementation_over_manifests():
     assert ".env" not in result
 
 
+def test_source_selection_prefers_app_code_over_alembic_migrations():
+    result = source_candidates(
+        [
+            "backend/alembic/versions/7ebcad6e592b_initial_domain_models.py",
+            "backend/app/routes.py",
+        ],
+        "Search for issues",
+        [],
+    )
+    assert result[0] == "backend/app/routes.py"
+
+
 def test_scanner_selection_and_coverage(tmp_path):
     from orion_worker.security_scanner import SecurityScanningEngine
 

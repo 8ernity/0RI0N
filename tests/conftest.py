@@ -24,6 +24,7 @@ for pkg_path in [
     ROOT / "services" / "api" / "src",
     ROOT / "services" / "orchestrator" / "src",
     ROOT / "services" / "worker" / "src",
+    ROOT / "services" / "memory" / "src",
 ]:
     if str(pkg_path) not in sys.path:
         sys.path.insert(0, str(pkg_path))
@@ -37,6 +38,9 @@ os.environ["SANDBOX_ADAPTER"] = "local_isolated"
 os.environ["ENABLE_GITHUB_WRITE_ACTIONS"] = "false"
 # A developer's .env may select github_actions; tests assume the default unless they opt in.
 os.environ["ORION_REPAIR_VERIFICATION"] = "sandbox"
+if os.getenv("RUN_LIVE_GENIFFY_SMOKE", "").strip().lower() not in {"1", "true", "yes"}:
+    os.environ["GENIFFY_ENABLED"] = "false"
+    os.environ.pop("GENIFFY_API_KEY", None)
 
 # Clear live provider credentials so tests do not make ambient network calls to LLMs
 for _k in [

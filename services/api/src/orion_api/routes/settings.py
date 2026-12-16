@@ -566,6 +566,29 @@ async def delete_my_account(
         for row in rows:
             await db.delete(row)
 
+    # Attempt remote Geniffy user space wipe while preserving pending deletion state on failure.
+    from orion_api.db.models import MemoryConfiguration
+    from orion_api.services.memory_store import delete_scope_space
+    from orion_memory import MemoryScope
+
+    deleted_remote, _ = await delete_scope_space(
+        db,
+        scope=MemoryScope.USER,
+        owner_id=current_user.id,
+        user_id=current_user.id,
+    )
+    if deleted_remote:
+        mem_cfgs = (
+            await db.scalars(
+                select(MemoryConfiguration).where(
+                    MemoryConfiguration.scope == MemoryScope.USER.value,
+                    MemoryConfiguration.owner_id == current_user.id,
+                )
+            )
+        ).all()
+        for mcfg in mem_cfgs:
+            await db.delete(mcfg)
+
     # Anonymize user identity cleanly rather than breaking FK history on tasks/audit logs
     current_user.display_name = "Deleted User"
     current_user.email = None

@@ -27,8 +27,9 @@ SECRET_PATTERNS = [
     re.compile(r"(sk-[A-Za-z0-9_\-]{20,})", re.IGNORECASE),
     re.compile(r"(gsk_[A-Za-z0-9_\-]{20,})", re.IGNORECASE),
     re.compile(r"(AIza[0-9A-Za-z\-_]{20,})"),
-    # Cloud Provider Keys
+    # Cloud Provider Keys & Geniffy Keys
     re.compile(r"(AKIA[0-9A-Z]{16})"),
+    re.compile(r"(gnf_[A-Za-z0-9_\-]{12,})", re.IGNORECASE),
     # Generic Bearer Tokens
     re.compile(r"(Bearer\s+)[A-Za-z0-9\-_\.=]{16,}", re.IGNORECASE),
     # Private Key PEM blocks

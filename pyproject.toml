@@ -27,6 +27,7 @@ dependencies = [
     # Windows tray icon for the local background app (orion_api.background).
     "pystray>=0.19.5; sys_platform == 'win32'",
     "pillow>=10.0.0; sys_platform == 'win32'",
+    "geniffy==0.8.0",
 ]
 
 [project.optional-dependencies]
@@ -53,6 +54,7 @@ packages = [
     "services/api/src/orion_api",
     "services/orchestrator/src/orion_orchestrator",
     "services/worker/src/orion_worker",
+    "services/memory/src/orion_memory",
 ]
 
 [tool.ruff]
@@ -74,6 +76,7 @@ mypy_path = [
     "services/api/src",
     "services/orchestrator/src",
     "services/worker/src",
+    "services/memory/src",
 ]
 exclude = ["build", "dist", ".venv"]
 
@@ -104,4 +107,5 @@ pythonpath = [
     "services/api/src",
     "services/orchestrator/src",
     "services/worker/src",
+    "services/memory/src",
 ]

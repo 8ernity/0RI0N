@@ -20,6 +20,7 @@ from orion_api.routes.ci_runs import router as ci_runs_router
 from orion_api.routes.github_auth import router as github_auth_router
 from orion_api.routes.github_setup import router as github_setup_router
 from orion_api.routes.health import router as health_router
+from orion_api.routes.memory import router as memory_router
 from orion_api.routes.models import router as models_router
 from orion_api.routes.policies import router as policies_router
 from orion_api.routes.repos import router as repos_router
@@ -262,6 +263,7 @@ def create_app() -> FastAPI:
     app.include_router(security_router)
     app.include_router(sessions_router)
     app.include_router(settings_router)
+    app.include_router(memory_router)
     app.include_router(models_router)
 
     return app
