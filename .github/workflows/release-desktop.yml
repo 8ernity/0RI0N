@@ -31,10 +31,10 @@ jobs:
             apps/web/package-lock.json
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@0854655655383329124443905597793510515664 # stable
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@8285223d173825e995f80702003a746532419266 # v2.7.5
         with:
           workspaces: apps/desktop/src-tauri
 
@@ -44,7 +44,7 @@ jobs:
           npm ci --prefix apps/desktop
 
       - name: Build Tauri NSIS installer & attach to Release
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@051253457193635588373356860007886475176d # v0.15.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

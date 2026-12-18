@@ -13,7 +13,7 @@ jobs:
     name: Label PR by changed paths
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/labeler@v5
+      - uses: actions/labeler@8558324f69d3119106820256193740266133036e # v5.1.0
         with:
           repo-token: "${{ secrets.GITHUB_TOKEN }}"
           configuration-path: ".github/labeler.yml"
