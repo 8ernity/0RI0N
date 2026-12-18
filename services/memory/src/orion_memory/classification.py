@@ -141,6 +141,9 @@ def classify_engineering_event(
     if event == MemoryEventType.INVESTIGATION_COMPLETED:
         return event, VerificationStatus.HISTORICAL, "medium", "normal"
 
+    if event == MemoryEventType.EXCHANGE_MARKER:
+        return event, VerificationStatus.HISTORICAL, "high", "normal"
+
     # TASK_COMPLETED
     if has_positive_verification_evidence(evidence_dict):
         return MemoryEventType.TASK_COMPLETED, VerificationStatus.VERIFIED, "high", "normal"

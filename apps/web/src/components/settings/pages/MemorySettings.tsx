@@ -584,6 +584,15 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
       const res = await api.createSessionHandoff({
         repo_id: repoId,
         workspace_id: workspaceId || undefined,
+        context: `Repository handoff submitted from ORION Settings for repository ${repoId}.`,
+        objective: handoffDone.trim(),
+        completed: handoffDone.trim(),
+        decisions: handoffFailed.trim() || "None recorded in this session.",
+        evidence: handoffVerified.trim(),
+        unresolved: "None reported.",
+        next_actions: handoffNext.trim(),
+        source_agent: "orion",
+        destination_agent: "all-agents",
         done: handoffDone.trim(),
         next_steps: handoffNext.trim(),
         failed_approaches: handoffFailed.trim() || "None recorded in this session.",
@@ -755,6 +764,42 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
                 : usageData?.error || "Usage reported when connected"}
             </div>
           </div>
+        </div>
+
+        <div
+          className="mt-3 rounded-lg p-3 text-xs space-y-2"
+          style={{ backgroundColor: "var(--orion-input)", border: "1px solid var(--orion-border)" }}
+        >
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span style={{ color: "var(--orion-text-muted)" }}>Active project space:</span>
+            <span className="font-mono" style={{ color: "var(--orion-text)" }}>
+              {statusData?.active_project_space || statusData?.scopes.repository?.space_id || statusData?.scopes.workspace?.space_id || statusData?.scopes.user?.space_id || "Not mapped yet"}
+            </span>
+            {statusData?.project_identity && (
+              <span style={{ color: "var(--orion-text-secondary)" }}>
+                Project <span className="font-mono">{statusData.project_identity.project_id}</span> · GitHub repo{" "}
+                <span className="font-mono">{statusData.project_identity.github_repository_id || statusData.project_identity.repository_name}</span>
+              </span>
+            )}
+          </div>
+          {statusData?.interoperability && statusData.interoperability.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              <span style={{ color: "var(--orion-text-muted)" }}>Agent interoperability:</span>
+              {statusData.interoperability.map((a) => (
+                <span
+                  key={a.agent}
+                  title={a.detail}
+                  className="rounded px-2 py-0.5 font-mono"
+                  style={{
+                    backgroundColor: a.verified ? "rgba(76, 175, 116, 0.15)" : "rgba(230, 162, 60, 0.15)",
+                    color: a.verified ? "#4CAF74" : "#E6A23C",
+                  }}
+                >
+                  {a.agent}: {a.status}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
@@ -1173,6 +1218,9 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
                           #{item.id} · {item.kind}
                           {item.status === "clash" ? " · CONFLICT" : ""}
                           {item.learned_at ? ` · ${formatTime(item.learned_at)}` : ""}
+                          {item.labels?.agent_source ? ` · agent: ${item.labels.agent_source}` : ""}
+                          {item.labels?.memory_type ? ` · ${item.labels.memory_type}` : ""}
+                          {item.labels?.verification_status ? ` · ${item.labels.verification_status}` : ""}
                         </div>
                         <div className="flex items-center gap-2">
                           <button

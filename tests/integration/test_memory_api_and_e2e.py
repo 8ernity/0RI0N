@@ -76,6 +76,8 @@ class FakeSpaceStore:
         self._episodes: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self._lessons: dict[str, list[dict[str, Any]]] = defaultdict(list)
         self._intentions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self.sessions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self.files: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
 
     def sdk(self) -> "_FakeSdkRoot":
         return _FakeSdkRoot(self, space_id="")
@@ -228,6 +230,65 @@ class _FakeSkillsResource:
         return {"id": skill_id, "retired": False}
 
 
+class _FakeSessionHandle:
+    def __init__(
+        self,
+        store: FakeSpaceStore,
+        space_id: str,
+        session_id: str,
+        *,
+        title: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> None:
+        self._store = store
+        self._space_id = space_id
+        self._session_id = session_id
+        self._title = title or "ORION agent session"
+        self._labels = dict(labels or {})
+
+    async def save(self, messages: list[dict[str, Any]]) -> Source:
+        if self._store.fail_writes:
+            raise APIConnectionError("Simulated Geniffy session write outage")
+        self._store._seq += 1
+        src_id = f"session_{self._store._seq}"
+        self._store.sessions[self._space_id].append(
+            {
+                "session_id": self._session_id,
+                "title": self._title,
+                "labels": self._labels,
+                "messages": list(messages),
+                "source_id": src_id,
+            }
+        )
+        return Source(id=src_id, kind="session", title=self._title, status="queued", labels=self._labels)
+
+
+class _FakeFilesResource:
+    def __init__(self, store: FakeSpaceStore, space_id: str) -> None:
+        self._store = store
+        self._space_id = space_id
+
+    async def put(self, path: str, text: str, *, labels: dict[str, str] | None = None) -> dict[str, Any]:
+        if self._store.fail_writes:
+            raise APIConnectionError("Simulated Geniffy file write outage")
+        self._store.files[self._space_id][path] = {"text": text, "labels": dict(labels or {})}
+        return {"path": path, "size": len(text), "labels": dict(labels or {})}
+
+    async def get(self, path: str) -> dict[str, Any]:
+        item = self._store.files.get(self._space_id, {}).get(path)
+        if item is None:
+            raise ValueError("File not found")
+        return {"path": path, **item}
+
+    async def list(self, prefix: str = "/", *, limit: int = 100, cursor: int = 0) -> dict[str, Any]:
+        items = [
+            {"path": p, "size": len(v["text"])}
+            for p, v in self._store.files.get(self._space_id, {}).items()
+            if p.startswith(prefix)
+        ]
+        return {"files": items[cursor : cursor + limit], "next": None}
+
+
 class _FakeSdkRoot:
     def __init__(self, store: FakeSpaceStore, *, space_id: str) -> None:
         self._store = store
@@ -235,9 +296,25 @@ class _FakeSdkRoot:
         self.memories = _FakeMemoriesResource(store, space_id)
         self.sources = _FakeSourcesResource(store, space_id)
         self.skills = _FakeSkillsResource(store, space_id)
+        self.files = _FakeFilesResource(store, space_id)
 
     def space(self, space: str | int) -> "_FakeSdkRoot":
         return _FakeSdkRoot(self._store, space_id=str(space))
+
+    def session(
+        self,
+        session_id: str,
+        *,
+        title: str | None = None,
+        labels: dict[str, str] | None = None,
+        timezone: str | None = None,
+    ) -> _FakeSessionHandle:
+        return _FakeSessionHandle(
+            self._store, self.space_id, session_id, title=title, labels=labels
+        )
+
+    async def changes(self, *, since: int = 0, limit: int = 50) -> dict[str, Any]:
+        return {"changes": [], "next": since}
 
     async def me(self) -> dict[str, Any]:
         if self._store.fail_reads:
@@ -1603,4 +1680,220 @@ async def test_skills_playbook_loop_timeline_api_and_repair_outcome_cycle(
     assert "memory.skills.matched" in audits
     assert "memory.skills.outcome" in audits
     assert "memory.intentions.resolved" in audits
+
+
+@pytest.mark.asyncio
+async def test_project_identity_status_exchange_marker_session_save_and_canonical_handoff(
+    memory_env: dict[str, Any],
+) -> None:
+    client_a: AsyncClient = memory_env["client_a"]
+    client_b: AsyncClient = memory_env["client_b"]
+    repo_a: Repository = memory_env["repo_a"]
+    ws_a: str = memory_env["ws_a"]
+    store: FakeSpaceStore = memory_env["store"]
+    svc: MemoryService = memory_env["svc"]
+
+    space_id = svc.space_id_for(MemoryScope.REPOSITORY, repo_a.id)
+
+    # 1. Status exposes canonical project identity, active project space, and truthful interoperability.
+    status_res = await client_a.get(
+        f"/api/v1/memory/status?repo_id={repo_a.id}&workspace_id={ws_a}"
+    )
+    assert status_res.status_code == 200, status_res.text
+    status = status_res.json()
+    identity = status["project_identity"]
+    assert identity["repository_id"] == repo_a.id
+    assert identity["github_repository_id"] == str(repo_a.github_repo_id)
+    assert identity["repository_name"] == "8ernity/repo-alpha"
+    assert identity["repository_url"] == "https://github.com/8ernity/repo-alpha"
+    assert identity["project_id"].startswith("orion-project-")
+    assert identity["geniffy_space_id"] == space_id
+    assert status["active_project_space"] == space_id
+    interop = {row["agent"]: row for row in status["interoperability"]}
+    assert interop["orion"]["verified"] is True
+    assert interop["orion"]["status"] == "connected"
+    assert interop["opencode"]["verified"] is False
+    assert interop["opencode"]["status"] == "user_action_required"
+    assert interop["codex"]["verified"] is False
+    assert interop["codex"]["status"] == "user_action_required"
+    assert interop["chatgpt"]["verified"] is False
+    assert interop["chatgpt"]["status"] == "blocked_by_external_configuration"
+
+    # 2. Cross-agent exchange marker writes provenance metadata into the shared project space.
+    marker = f"OP-EXCHANGE-{uuid.uuid4().hex[:10]}"
+    ex_res = await client_a.post(
+        "/api/v1/memory/exchange",
+        json={
+            "repo_id": repo_a.id,
+            "workspace_id": ws_a,
+            "agent_source": "opencode",
+            "destination_agent": "chatgpt",
+            "marker": marker,
+            "content": f"OpenCode wrote {marker} for ChatGPT shared-memory verification.",
+            "task_id": "task-exchange-1",
+            "dispatch_now": True,
+            "wait_for_indexing": True,
+        },
+    )
+    assert ex_res.status_code == 200, ex_res.text
+    ex_body = ex_res.json()
+    assert ex_body["status"] == "SYNCED"
+    assert ex_body["synced"] is True and ex_body["queued"] is False
+    assert ex_body["space_id"] == space_id
+
+    inspect_res = await client_a.get(
+        f"/api/v1/memory/repository?repo_id={repo_a.id}&q={marker}"
+    )
+    assert inspect_res.status_code == 200, inspect_res.text
+    memories = inspect_res.json()["memories"]
+    hit = next(m for m in memories if marker in m["text"])
+    assert hit["labels"]["agent_source"] == "opencode"
+    assert hit["labels"]["memory_type"] == "exchange.marker"
+    assert hit["labels"]["visibility_scope"] == "repository"
+    assert hit["labels"]["project_id"] == identity["project_id"]
+    assert hit["labels"]["destination_agent"] == "chatgpt"
+
+    # Once a synced exchange marker authored by an external agent is observed, status reflects it.
+    status_after = (
+        await client_a.get(f"/api/v1/memory/status?repo_id={repo_a.id}&workspace_id={ws_a}")
+    ).json()
+    interop_after = {row["agent"]: row for row in status_after["interoperability"]}
+    assert interop_after["opencode"]["verified"] is True
+    assert interop_after["opencode"]["status"] == "connected"
+    assert interop_after["codex"]["verified"] is False
+    assert interop_after["codex"]["status"] == "user_action_required"
+    assert interop_after["chatgpt"]["verified"] is False
+    assert interop_after["chatgpt"]["status"] == "blocked_by_external_configuration"
+
+    # A synced exchange marker authored by Codex flips the Codex badge too.
+    codex_marker = f"CX-EXCHANGE-{uuid.uuid4().hex[:10]}"
+    codex_res = await client_a.post(
+        "/api/v1/memory/exchange",
+        json={
+            "repo_id": repo_a.id,
+            "workspace_id": ws_a,
+            "agent_source": "codex",
+            "destination_agent": "opencode",
+            "marker": codex_marker,
+            "content": f"Codex wrote {codex_marker} for OpenCode shared-memory verification.",
+            "dispatch_now": True,
+            "wait_for_indexing": True,
+        },
+    )
+    assert codex_res.status_code == 200, codex_res.text
+    assert codex_res.json()["status"] == "SYNCED"
+    status_after_codex = (
+        await client_a.get(f"/api/v1/memory/status?repo_id={repo_a.id}&workspace_id={ws_a}")
+    ).json()
+    interop_after_codex = {row["agent"]: row for row in status_after_codex["interoperability"]}
+    assert interop_after_codex["codex"]["verified"] is True
+    assert interop_after_codex["codex"]["status"] == "connected"
+    assert interop_after_codex["opencode"]["verified"] is True
+    assert interop_after_codex["chatgpt"]["verified"] is False
+
+    # Unauthorized users cannot write exchange markers into another workspace's repository space.
+    denied = await client_b.post(
+        "/api/v1/memory/exchange",
+        json={
+            "repo_id": repo_a.id,
+            "workspace_id": ws_a,
+            "agent_source": "chatgpt",
+            "marker": f"OP-DENIED-{uuid.uuid4().hex[:8]}",
+            "dispatch_now": False,
+        },
+    )
+    assert denied.status_code == 403
+
+    # 3. Canonical seven-section handoff via the new structured fields preserves legacy headings too.
+    handoff_res = await client_a.post(
+        "/api/v1/memory/handoff",
+        json={
+            "repo_id": repo_a.id,
+            "workspace_id": ws_a,
+            "session_id": "sess-canonical-1",
+            "branch": "main",
+            "context": "Fresh session resumed from shared Geniffy project memory.",
+            "objective": "Verify all seven handoff sections survive Geniffy sync.",
+            "completed": "Added unified metadata, exchange marker and session-save surfaces.",
+            "decisions": "Rejected duplicate project IDs; GitHub repo ID is canonical.",
+            "evidence": "pytest integration suite passed.",
+            "unresolved": "ChatGPT connector requires user action.",
+            "next_actions": "Inspect retrieved handoff in a fresh session.",
+            "source_agent": "opencode",
+            "destination_agent": "chatgpt",
+            "task_id": "task-handoff-1",
+            "verified": True,
+            "dispatch_now": True,
+            "wait_for_indexing": True,
+        },
+    )
+    assert handoff_res.status_code == 200, handoff_res.text
+    hbody = handoff_res.json()
+    assert hbody["status"] == "SYNCED"
+    assert hbody["source_agent"] == "opencode"
+    assert hbody["destination_agent"] == "chatgpt"
+    assert hbody["project_identity"]["project_id"] == identity["project_id"]
+    assert hbody["sections"] == [
+        "Context",
+        "Objective",
+        "Completed",
+        "Decisions",
+        "Evidence",
+        "Unresolved",
+        "Next actions",
+    ]
+    stored = store._spaces[space_id][-1]
+    assert stored.source is not None
+    assert stored.source.labels.get("agent_source") == "opencode"
+    assert stored.source.labels.get("destination_agent") == "chatgpt"
+    for heading in (
+        "### Context",
+        "### Objective",
+        "### Completed",
+        "### Decisions",
+        "### Evidence",
+        "### Unresolved",
+        "### Next actions",
+        "### DONE",
+        "### NEXT",
+        "### REPOSITORY STATE",
+    ):
+        assert heading in stored.text, heading
+
+    # 4. Session ingestion uses Geniffy session().save() inside the authorized project space.
+    sess_res = await client_a.post(
+        "/api/v1/memory/session/save",
+        json={
+            "scope": "repository",
+            "workspace_id": ws_a,
+            "repo_id": repo_a.id,
+            "session_id": "sess-save-1",
+            "title": "OpenCode handoff session",
+            "messages": [
+                {"role": "user", "content": "Summarize the shared memory contract."},
+                {"role": "assistant", "content": "Geniffy is the shared source of truth; ORION maps project identity."},
+            ],
+        },
+    )
+    assert sess_res.status_code == 200, sess_res.text
+    sbody = sess_res.json()
+    assert sbody["status"] == "queued"
+    assert sbody["messages_saved"] == 2
+    saved_sessions = store.sessions[space_id]
+    assert saved_sessions[-1]["session_id"] == "sess-save-1"
+    assert saved_sessions[-1]["labels"]["agent_source"] == "orion"
+    assert saved_sessions[-1]["labels"]["memory_type"] == "session.transcript"
+    assert saved_sessions[-1]["labels"]["project_id"] == identity["project_id"]
+
+    denied_session = await client_b.post(
+        "/api/v1/memory/session/save",
+        json={
+            "scope": "repository",
+            "workspace_id": ws_a,
+            "repo_id": repo_a.id,
+            "session_id": "sess-denied",
+            "messages": [{"role": "user", "content": "Should be denied"}],
+        },
+    )
+    assert denied_session.status_code == 403
 

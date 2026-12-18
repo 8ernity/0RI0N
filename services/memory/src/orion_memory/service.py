@@ -7,7 +7,7 @@ from typing import Any
 
 from orion_memory.client import GeniffyMemoryClient
 from orion_memory.exceptions import MemoryDisabledError, OrionMemoryError
-from orion_memory.identifiers import build_external_id, build_space_id
+from orion_memory.identifiers import build_external_id, build_repository_identity, build_space_id
 from orion_memory.ingestion import (
     build_ingested_payload,
     render_handoff_document,
@@ -20,6 +20,7 @@ from orion_memory.retrieval import (
 )
 from orion_memory.sanitization import sanitize_text
 from orion_memory.schemas import (
+    AgentSource,
     BuiltMemoryContext,
     IngestedMemoryPayload,
     MemoryDetailRecord,
@@ -30,12 +31,14 @@ from orion_memory.schemas import (
     MemorySearchResult,
     MemoryUsageSummary,
     ProjectMemoryHighlights,
+    RepositoryIdentity,
     RetrievedScopeContext,
     SanitizationResult,
     SkillRecord,
     SkillsSnapshot,
     StructuredHandoffPayload,
     TimelineStateSnapshot,
+    VisibilityScope,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +59,25 @@ class MemoryService:
             scope,
             internal_owner_id,
             environment=self.client.environment,
+        )
+
+    def repository_identity(
+        self,
+        *,
+        orion_repository_id: str,
+        repository_name: str | None = None,
+        repository_url: str | None = None,
+        github_repository_id: str | int | None = None,
+        geniffy_space_id: str | None = None,
+    ) -> RepositoryIdentity:
+        """Canonical project/GitHub identity mapped to the server-generated Geniffy space."""
+        return build_repository_identity(
+            orion_repository_id=orion_repository_id,
+            repository_name=repository_name,
+            repository_url=repository_url,
+            github_repository_id=github_repository_id,
+            environment=self.client.environment,
+            geniffy_space_id=geniffy_space_id,
         )
 
     async def health(self) -> MemoryHealthStatus:
@@ -215,8 +237,22 @@ class MemoryService:
         session_id: str | None = None,
         evidence: dict[str, Any] | None = None,
         extra_labels: dict[str, Any] | None = None,
+        project_id: str | None = None,
+        repository_id: str | None = None,
+        repository_name: str | None = None,
+        repository_url: str | None = None,
+        branch: str | None = None,
+        agent_source: AgentSource | str | None = None,
+        memory_type: str | None = None,
+        task_id: str | None = None,
+        related_memory_ids: list[str] | None = None,
+        visibility_scope: VisibilityScope | str | None = None,
+        created_at: str | None = None,
     ) -> tuple[IngestedMemoryPayload | None, SanitizationResult | None, str | None]:
         """Classifies and sanitizes an engineering event before queueing or syncing to Geniffy."""
+        effective_repository_id = repository_id
+        if effective_repository_id is None and MemoryScope(scope) == MemoryScope.REPOSITORY:
+            effective_repository_id = owner_id
         payload, skip_reason = build_ingested_payload(
             scope=scope,
             requested_event_type=requested_event_type,
@@ -234,6 +270,17 @@ class MemoryService:
             session_id=session_id,
             evidence=evidence,
             extra_labels=extra_labels,
+            project_id=project_id,
+            repository_id=effective_repository_id,
+            repository_name=repository_name,
+            repository_url=repository_url,
+            branch=branch,
+            agent_source=agent_source,
+            memory_type=memory_type,
+            task_id=task_id,
+            related_memory_ids=related_memory_ids,
+            visibility_scope=visibility_scope,
+            created_at=created_at,
         )
         if payload is None:
             return None, None, skip_reason
@@ -286,6 +333,48 @@ class MemoryService:
             session=session,
             wait_for_indexing=wait_for_indexing,
             wait_timeout_seconds=wait_timeout_seconds,
+        )
+
+    async def save_session_messages(
+        self,
+        *,
+        scope: MemoryScope,
+        owner_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        title: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Persists sanitized session turns into the authorized Geniffy space via session().save()."""
+        if not self.client.enabled:
+            raise MemoryDisabledError("Geniffy memory integration is disabled.")
+        space_id = self.space_id_for(scope, owner_id)
+        return await self.client.save_session_messages(
+            space_id=space_id,
+            session_id=session_id,
+            messages=messages,
+            title=title,
+            labels=labels,
+        )
+
+    async def list_changes(self, *, scope: MemoryScope, owner_id: str, since: int = 0, limit: int = 50) -> dict[str, Any]:
+        """Incremental changes (since cursor) for an authorized scope."""
+        return await self.client.list_changes(
+            space_id=self.space_id_for(scope, owner_id), since=since, limit=limit
+        )
+
+    async def put_file(
+        self,
+        *,
+        scope: MemoryScope,
+        owner_id: str,
+        path: str,
+        text: str,
+        labels: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Stores a sanitized project file inside the authorized Geniffy space."""
+        return await self.client.put_file(
+            space_id=self.space_id_for(scope, owner_id), path=path, text=text, labels=labels
         )
 
     async def inspect_scope(

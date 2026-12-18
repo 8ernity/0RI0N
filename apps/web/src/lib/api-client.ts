@@ -36,6 +36,7 @@ import type {
   MemoryAuditItem,
   MemoryDetailRecord,
   MemoryInspectResponse,
+  MemoryProjectIdentity,
   MemoryScope,
   MemoryScopeConfig,
   MemorySkillsResponse,
@@ -1405,13 +1406,22 @@ export class OrionApiClient {
     session_id?: string | null;
     branch?: string;
     commit_sha?: string | null;
-    done: string;
-    next_steps: string;
+    context?: string;
+    objective?: string;
+    completed?: string;
+    decisions?: string;
+    evidence?: string;
+    unresolved?: string;
+    next_actions?: string;
+    source_agent?: "orion" | "opencode" | "codex" | "chatgpt";
+    destination_agent?: string;
+    task_id?: string | null;
+    done?: string;
+    next_steps?: string;
     broken?: string;
     failed_approaches?: string;
-    verified_knowledge: string;
+    verified_knowledge?: string;
     files_changed?: string[];
-    evidence?: string;
     verified?: boolean | null;
     dispatch_now?: boolean;
     wait_for_indexing?: boolean;
@@ -1421,12 +1431,60 @@ export class OrionApiClient {
     space_id: string;
     external_source_id?: string | null;
     last_error?: string | null;
+    project_identity?: MemoryProjectIdentity | null;
+    source_agent?: string;
+    destination_agent?: string;
+    sections?: string[];
   }> {
     const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/handoff"), {
       method: "POST",
       body: JSON.stringify(payload),
     });
     if (!res.ok) await this.throwError(res, "Failed to save session handoff");
+    return res.json();
+  }
+
+  async recordAgentExchangeMarker(payload: {
+    repo_id: string;
+    workspace_id?: string | null;
+    agent_source: "orion" | "opencode" | "codex" | "chatgpt";
+    destination_agent?: string;
+    marker: string;
+    content?: string;
+    task_id?: string | null;
+    dispatch_now?: boolean;
+    wait_for_indexing?: boolean;
+  }): Promise<{
+    event_id: string;
+    status: string;
+    space_id: string;
+    external_source_id?: string | null;
+    last_error?: string | null;
+    marker: string;
+    queued: boolean;
+    synced: boolean;
+  }> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/exchange"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to record exchange marker");
+    return res.json();
+  }
+
+  async saveAgentSession(payload: {
+    scope?: MemoryScope;
+    workspace_id?: string | null;
+    repo_id?: string | null;
+    session_id: string;
+    title?: string;
+    messages: Array<{ role: string; content: string }>;
+  }): Promise<{ source_id?: string | null; status: string; messages_saved: number }> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/memory/session/save"), {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to save agent session");
     return res.json();
   }
 

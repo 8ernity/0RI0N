@@ -27,9 +27,11 @@ from orion_memory import (
     MemoryScope,
     MemoryService,
     OrionMemoryError,
+    ProjectIdentity,
     StructuredHandoffPayload,
     VerificationStatus,
     build_idempotency_key,
+    build_repository_identity,
     build_space_id,
 )
 from sqlalchemy import and_, func, or_, select
@@ -148,6 +150,31 @@ async def authorize_scope(
     return repo.id, repo.workspace_id, repo.id, repo.full_name
 
 
+async def _apply_repository_identity(
+    db: AsyncSession,
+    row: MemoryConfiguration,
+    *,
+    repository_id: str,
+    environment: str,
+) -> ProjectIdentity | None:
+    repo = await db.get(Repository, repository_id)
+    if repo is None:
+        return None
+    identity = build_repository_identity(
+        orion_repository_id=repo.id,
+        repository_name=repo.full_name,
+        github_repository_id=repo.github_repo_id,
+        environment=environment,
+        geniffy_space_id=row.space_id,
+    )
+    existing = dict(row.config_json or {})
+    existing["project_identity"] = identity.model_dump()
+    existing["geniffy_space_id"] = row.space_id
+    existing["identity_source"] = "server_canonical"
+    row.config_json = existing
+    return identity
+
+
 async def ensure_memory_config(
     db: AsyncSession,
     *,
@@ -157,7 +184,7 @@ async def ensure_memory_config(
     repo_id: str | None = None,
     environment: str | None = None,
 ) -> MemoryConfiguration:
-    """Returns or initializes a PostgreSQL MemoryConfiguration record with server-generated space_id."""
+    """Returns or initializes a PostgreSQL MemoryConfiguration with server-generated space_id."""
     cfg_stmt = select(MemoryConfiguration).where(
         MemoryConfiguration.scope == scope.value,
         MemoryConfiguration.owner_id == owner_id,
@@ -168,6 +195,10 @@ async def ensure_memory_config(
     if row is not None:
         if not row.space_id:
             row.space_id = expected_space
+        if scope == MemoryScope.REPOSITORY:
+            await _apply_repository_identity(
+                db, row, repository_id=repo_id or owner_id, environment=env
+            )
         return row
 
     row = MemoryConfiguration(
@@ -185,6 +216,10 @@ async def ensure_memory_config(
     )
     db.add(row)
     await db.flush()
+    if scope == MemoryScope.REPOSITORY:
+        await _apply_repository_identity(
+            db, row, repository_id=repo_id or owner_id, environment=env
+        )
     return row
 
 
@@ -375,6 +410,17 @@ async def enqueue_memory_sync_event(
     session_id: str | None = None,
     evidence: dict[str, Any] | None = None,
     extra_labels: dict[str, Any] | None = None,
+    project_id: str | None = None,
+    repository_id: str | None = None,
+    repository_name: str | None = None,
+    repository_url: str | None = None,
+    branch: str | None = None,
+    agent_source: str | None = None,
+    memory_type: str | None = None,
+    task_id: str | None = None,
+    related_memory_ids: list[str] | None = None,
+    visibility_scope: str | None = None,
+    created_at: str | None = None,
     correlation_id: str | None = None,
     memory_service: MemoryService | None = None,
 ) -> MemorySyncEvent | None:
@@ -394,6 +440,26 @@ async def enqueue_memory_sync_event(
     if not cfg.enabled or not cfg.auto_save or cfg.deletion_pending:
         return None
 
+    # Resolve canonical repository identity/provenance from PostgreSQL (never client-supplied).
+    effective_repo_id = repository_id or (owner_id if scope_enum == MemoryScope.REPOSITORY else None)
+    effective_project_id = project_id
+    effective_repo_name = repository_name or repository
+    effective_repo_url = repository_url
+    if scope_enum == MemoryScope.REPOSITORY and effective_repo_id:
+        repo_row = await db.get(Repository, effective_repo_id)
+        if repo_row is not None:
+            identity = build_repository_identity(
+                orion_repository_id=repo_row.id,
+                repository_name=repo_row.full_name,
+                github_repository_id=repo_row.github_repo_id,
+                environment=svc.client.environment,
+                geniffy_space_id=cfg.space_id,
+            )
+            effective_project_id = effective_project_id or identity.project_id
+            effective_repo_name = effective_repo_name or identity.repository_name
+            effective_repo_url = effective_repo_url or identity.repository_url
+            effective_repo_id = effective_repo_id or identity.repository_id
+
     payload, sanitized, skip_reason = svc.prepare_ingestion(
         scope=scope_enum,
         owner_id=owner_id,
@@ -401,7 +467,7 @@ async def enqueue_memory_sync_event(
         source_ref=source_ref,
         title=title,
         summary=summary,
-        repository=repository,
+        repository=repository or effective_repo_name,
         root_cause=root_cause,
         resolution=resolution,
         verification=verification,
@@ -412,6 +478,17 @@ async def enqueue_memory_sync_event(
         session_id=session_id,
         evidence=evidence,
         extra_labels=extra_labels,
+        project_id=effective_project_id,
+        repository_id=effective_repo_id,
+        repository_name=effective_repo_name,
+        repository_url=effective_repo_url,
+        branch=branch,
+        agent_source=agent_source,
+        memory_type=memory_type,
+        task_id=task_id,
+        related_memory_ids=related_memory_ids,
+        visibility_scope=visibility_scope,
+        created_at=created_at,
     )
     if payload is None or sanitized is None:
         logger.debug("Skipping memory event (%s): %s", requested_event_type, skip_reason)
@@ -513,6 +590,24 @@ async def enqueue_session_handoff_event(
     )
     if not cfg.enabled or cfg.deletion_pending:
         return None
+
+    if not handoff.project_id or not handoff.repository_id or not handoff.repository_url:
+        repo_row = await db.get(Repository, repo_id)
+        if repo_row is not None:
+            identity = build_repository_identity(
+                orion_repository_id=repo_row.id,
+                repository_name=repo_row.full_name,
+                github_repository_id=repo_row.github_repo_id,
+                environment=svc.client.environment,
+                geniffy_space_id=cfg.space_id,
+            )
+            handoff = handoff.model_copy(
+                update={
+                    "project_id": handoff.project_id or identity.project_id,
+                    "repository_id": handoff.repository_id or identity.repository_id,
+                    "repository_url": handoff.repository_url or identity.repository_url,
+                }
+            )
 
     sanitized = svc.prepare_handoff(handoff=handoff)
     if sanitized.blocked:

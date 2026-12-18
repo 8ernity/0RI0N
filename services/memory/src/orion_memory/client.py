@@ -17,7 +17,7 @@ from orion_memory.exceptions import (
     normalize_geniffy_error,
 )
 from orion_memory.identifiers import validate_space_id
-from orion_memory.sanitization import sanitize_text
+from orion_memory.sanitization import sanitize_metadata, sanitize_text
 from orion_memory.schemas import (
     MemoryDetailRecord,
     MemoryHealthStatus,
@@ -629,6 +629,125 @@ class GeniffyMemoryClient:
             items = await sdk.space(safe_space).intentions(status=status, limit=limit)
             self._breaker.record_success()
             return [dict(item) for item in (items or []) if isinstance(item, dict)]
+        except Exception as exc:
+            raise self._handle_error(exc) from exc
+
+    async def save_session_messages(
+        self,
+        *,
+        space_id: str,
+        session_id: str,
+        messages: list[dict[str, Any]],
+        title: str | None = None,
+        labels: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Persists a sanitized conversation session into the authorized Geniffy space."""
+        safe_space = validate_space_id(space_id)
+        clean_messages: list[dict[str, Any]] = []
+        for raw in messages:
+            if not isinstance(raw, dict):
+                continue
+            role = str(raw.get("role") or "user")[:32]
+            raw_content = str(raw.get("content") or "").strip()
+            if not raw_content:
+                continue
+            clean_content, _, blocked = sanitize_text(raw_content[:3500], max_chars=3500)
+            if blocked or not clean_content.strip():
+                continue
+            clean_messages.append({"role": role, "content": clean_content})
+        if not clean_messages:
+            return {"source_id": None, "status": "skipped", "messages_saved": 0}
+        try:
+            sdk = self._assert_ready()
+            scoped = sdk.space(safe_space)
+            safe_labels, _ = sanitize_metadata(labels or {})
+            session_handle = scoped.session(
+                str(session_id)[:120],
+                title=(title or "ORION agent session")[:160],
+                labels=safe_labels or None,
+            )
+            source = await session_handle.save(clean_messages)
+            self._breaker.record_success()
+            return {
+                "source_id": getattr(source, "id", None) if source is not None else None,
+                "status": str(getattr(source, "status", "queued")) if source is not None else "queued",
+                "messages_saved": len(clean_messages),
+            }
+        except Exception as exc:
+            raise self._handle_error(exc) from exc
+
+    async def list_changes(
+        self,
+        *,
+        space_id: str,
+        since: int = 0,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        """Returns incremental Geniffy memory changes for a scoped space."""
+        safe_space = validate_space_id(space_id)
+        try:
+            sdk = self._assert_ready()
+            data = await sdk.space(safe_space).changes(since=max(0, int(since)), limit=max(1, min(200, int(limit))))
+            self._breaker.record_success()
+            return dict(data or {})
+        except Exception as exc:
+            raise self._handle_error(exc) from exc
+
+    async def put_file(
+        self,
+        *,
+        space_id: str,
+        path: str,
+        text: str,
+        labels: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Stores a sanitized project document in Geniffy Files inside a scoped space."""
+        safe_space = validate_space_id(space_id)
+        clean_text, _, blocked = sanitize_text(text, max_chars=8000)
+        if blocked:
+            raise ValueError(f"File content rejected by sanitizer: {blocked}")
+        try:
+            sdk = self._assert_ready()
+            info = await sdk.space(safe_space).files.put(
+                path=path.strip()[:240],
+                text=clean_text,
+                labels=dict(labels or {}) or None,
+            )
+            self._breaker.record_success()
+            if hasattr(info, "model_dump"):
+                return dict(info.model_dump())
+            return {k: getattr(info, k, None) for k in ("path", "size", "updated_at", "labels")}
+        except Exception as exc:
+            raise self._handle_error(exc) from exc
+
+    async def get_file(self, *, space_id: str, path: str) -> dict[str, Any]:
+        safe_space = validate_space_id(space_id)
+        try:
+            sdk = self._assert_ready()
+            item = await sdk.space(safe_space).files.get(path)
+            self._breaker.record_success()
+            if hasattr(item, "model_dump"):
+                return dict(item.model_dump())
+            return {"path": path, "text": str(getattr(item, "text", "") or "")}
+        except Exception as exc:
+            raise self._handle_error(exc) from exc
+
+    async def list_files(
+        self,
+        *,
+        space_id: str,
+        prefix: str = "/",
+        limit: int = 100,
+        cursor: int = 0,
+    ) -> dict[str, Any]:
+        safe_space = validate_space_id(space_id)
+        try:
+            sdk = self._assert_ready()
+            page = await sdk.space(safe_space).files.list(prefix=prefix, limit=limit, cursor=cursor)
+            self._breaker.record_success()
+            if hasattr(page, "model_dump"):
+                return dict(page.model_dump())
+            return {"files": list(getattr(page, "files", []) or []), "next": getattr(page, "next", None)}
         except Exception as exc:
             raise self._handle_error(exc) from exc
 

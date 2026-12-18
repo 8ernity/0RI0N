@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class MemoryScope(StrEnum):
@@ -27,6 +27,25 @@ class MemoryEventType(StrEnum):
     SESSION_HANDOFF = "session.handoff"
     USER_PREFERENCE_UPDATED = "user.preference.updated"
     WORKSPACE_STANDARD_UPDATED = "workspace.standard.updated"
+    EXCHANGE_MARKER = "exchange.marker"
+
+
+class AgentSource(StrEnum):
+    """Coding agent that authored a shared engineering memory."""
+
+    ORION = "orion"
+    OPENCODE = "opencode"
+    CODEX = "codex"
+    CHATGPT = "chatgpt"
+
+
+class VisibilityScope(StrEnum):
+    """Explicit visibility boundary recorded alongside every engineering memory."""
+
+    USER = "user"
+    WORKSPACE = "workspace"
+    REPOSITORY = "repository"
+    SHARED_PROJECT = "shared_project"
 
 
 class VerificationStatus(StrEnum):
@@ -40,6 +59,73 @@ class MemoryApprovalPolicy(StrEnum):
     AUTO_VERIFIED_ONLY = "auto_verified_only"
     AUTO_ALL_SANITIZED = "auto_all_sanitized"
     MANUAL_APPROVAL = "manual_approval"
+
+
+class ProjectIdentity(BaseModel):
+    """Canonical project/repository identity and explicit Geniffy space mapping.
+
+    Tenancy contract: ``geniffy_space_id`` is server-generated from the authenticated
+    repository/workspace/user identifiers and environment. Clients never choose a space.
+    """
+
+    project_id: str
+    repository_id: str
+    github_repository_id: str | None = None
+    repository_name: str
+    repository_url: str
+    geniffy_space_id: str
+    environment: str = "staging"
+    visibility_scope: VisibilityScope = VisibilityScope.REPOSITORY
+
+
+class RepositoryIdentity(ProjectIdentity):
+    """Alias emphasizing repository-scoped canonical identity."""
+
+
+class EngineeringMemoryMetadata(BaseModel):
+    """Unified, validated provenance metadata attached to every shared memory.
+
+    These fields are normalized into Geniffy-supported string labels (``to_labels``);
+    ORION keeps the authoritative record in PostgreSQL while Geniffy carries labels for
+    cross-agent retrieval/provenance.
+    """
+
+    project_id: str | None = Field(default=None, max_length=128)
+    repository_id: str | None = Field(default=None, max_length=128)
+    repository_name: str | None = Field(default=None, max_length=255)
+    repository_url: str | None = Field(default=None, max_length=512)
+    branch: str | None = Field(default=None, max_length=120)
+    commit_sha: str | None = Field(default=None, max_length=64)
+    agent_source: AgentSource = AgentSource.ORION
+    memory_type: str = Field(default="engineering.note", max_length=80)
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    task_id: str | None = Field(default=None, max_length=128)
+    session_id: str | None = Field(default=None, max_length=128)
+    confidence: str = Field(default="medium", max_length=24)
+    verification_status: VerificationStatus = VerificationStatus.UNVERIFIED
+    related_memory_ids: list[str] = Field(default_factory=list)
+    visibility_scope: VisibilityScope = VisibilityScope.REPOSITORY
+
+    def to_labels(self) -> dict[str, str]:
+        """Maps metadata to Geniffy-compatible string labels only (no secrets)."""
+        raw: dict[str, Any] = {
+            "project_id": self.project_id,
+            "repository_id": self.repository_id,
+            "repository_name": self.repository_name,
+            "repository_url": self.repository_url,
+            "branch": self.branch,
+            "commit_sha": self.commit_sha,
+            "agent_source": self.agent_source.value,
+            "memory_type": self.memory_type,
+            "created_at": self.created_at,
+            "task_id": self.task_id,
+            "session_id": self.session_id,
+            "confidence": self.confidence,
+            "verification_status": self.verification_status.value,
+            "related_memory_ids": ",".join(str(x) for x in self.related_memory_ids if x),
+            "visibility_scope": self.visibility_scope.value,
+        }
+        return {k: str(v).strip()[:120] for k, v in raw.items() if v is not None and str(v).strip()}
 
 
 class MemoryRecord(BaseModel):
@@ -158,23 +244,91 @@ class IngestedMemoryPayload(BaseModel):
     importance: str = "normal"
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     labels: dict[str, str] = Field(default_factory=dict)
+    project_id: str | None = None
+    repository_id: str | None = None
+    repository_name: str | None = None
+    repository_url: str | None = None
+    branch: str | None = None
+    agent_source: AgentSource = AgentSource.ORION
+    memory_type: str = ""
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    task_id: str | None = None
+    related_memory_ids: list[str] = Field(default_factory=list)
+    visibility_scope: VisibilityScope = VisibilityScope.REPOSITORY
+    metadata: EngineeringMemoryMetadata | None = None
 
 
 class StructuredHandoffPayload(BaseModel):
-    """Explicit engineering handoff document saved for fresh cross-agent continuity."""
+    """Seven-section structured engineering handoff for fresh cross-agent continuity.
+
+    Canonical sections required by the shared-memory contract:
+    Context, Objective, Completed, Decisions, Evidence, Unresolved, Next actions.
+    Legacy field names (``done``, ``next_steps``, ``broken``, ``failed_approaches``,
+    ``verified_knowledge``) remain accepted and are normalized into the canonical
+    sections for backward compatibility.
+    """
 
     repository: str
     branch: str = "main"
     commit_sha: str | None = None
     session_id: str | None = None
-    done: str
-    next_steps: str
-    broken: str = "None reported."
-    failed_approaches: str = "None recorded in this session."
-    verified_knowledge: str
-    files_changed: list[str] = Field(default_factory=list)
+    context: str = ""
+    objective: str = ""
+    completed: str = ""
+    decisions: str = ""
     evidence: str = "No test output recorded."
+    unresolved: str = ""
+    next_actions: str = ""
+    source_agent: str = AgentSource.ORION.value
+    destination_agent: str = "all-agents"
+    project_id: str | None = None
+    repository_id: str | None = None
+    repository_url: str | None = None
+    task_id: str | None = None
+    # Legacy compatibility fields
+    done: str = ""
+    next_steps: str = ""
+    broken: str = ""
+    failed_approaches: str = ""
+    verified_knowledge: str = ""
+    files_changed: list[str] = Field(default_factory=list)
     verification_status: VerificationStatus = VerificationStatus.HISTORICAL
+
+    @model_validator(mode="after")
+    def _normalize_handoff_sections(self) -> "StructuredHandoffPayload":
+        if not self.completed and self.done:
+            self.completed = self.done
+        if not self.done and self.completed:
+            self.done = self.completed
+        if not self.next_actions and self.next_steps:
+            self.next_actions = self.next_steps
+        if not self.next_steps and self.next_actions:
+            self.next_steps = self.next_actions
+        if not self.unresolved and self.broken:
+            self.unresolved = self.broken
+        if not self.broken and self.unresolved:
+            self.broken = self.unresolved
+        if not self.decisions and self.failed_approaches:
+            self.decisions = self.failed_approaches
+        if not self.failed_approaches and self.decisions:
+            self.failed_approaches = self.decisions
+        if not self.verified_knowledge and self.evidence:
+            self.verified_knowledge = self.evidence
+        if not self.objective:
+            first_line = (self.completed or self.done or self.evidence or self.repository).strip().splitlines()
+            self.objective = first_line[0][:400] if first_line else self.repository
+        if not self.context:
+            self.context = (
+                f"Repository: {self.repository}; branch: {self.branch}; "
+                f"source agent: {self.source_agent}; destination agent: {self.destination_agent}."
+            )
+        if not self.evidence:
+            self.evidence = self.verified_knowledge or "No test output recorded."
+        if not self.unresolved:
+            self.unresolved = "None reported."
+        if not self.decisions:
+            self.decisions = "No architectural or repair decisions recorded."
+        return self
 
 
 class MemoryHealthStatus(BaseModel):

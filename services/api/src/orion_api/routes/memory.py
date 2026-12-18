@@ -35,8 +35,9 @@ from orion_memory import (
     OrionMemoryError,
     StructuredHandoffPayload,
     VerificationStatus,
+    build_repository_identity,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -56,6 +57,7 @@ class ScopeConfigOut(BaseModel):
     last_synced_at: datetime | None = None
     deletion_pending: bool = False
     deletion_error: str | None = None
+    project_identity: dict[str, Any] | None = None
 
 
 class MemoryStatusResponse(BaseModel):
@@ -70,6 +72,9 @@ class MemoryStatusResponse(BaseModel):
     last_synced_at: datetime | None = None
     sync_counts: dict[str, int]
     scopes: dict[str, ScopeConfigOut | None]
+    project_identity: dict[str, Any] | None = None
+    active_project_space: str | None = None
+    interoperability: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ScopeConfigPatch(BaseModel):
@@ -110,16 +115,55 @@ class HandoffCreateRequest(BaseModel):
     session_id: str | None = None
     branch: str = Field(default="main", max_length=120)
     commit_sha: str | None = Field(default=None, max_length=64)
-    done: str = Field(..., min_length=8, max_length=2000)
-    next_steps: str = Field(..., min_length=4, max_length=2000)
-    broken: str = Field(default="None reported.", max_length=1500)
-    failed_approaches: str = Field(default="None recorded.", max_length=1500)
-    verified_knowledge: str = Field(..., min_length=8, max_length=2000)
-    files_changed: list[str] = Field(default_factory=list, max_length=20)
+    context: str = Field(default="", max_length=2500)
+    objective: str = Field(default="", max_length=2000)
+    completed: str = Field(default="", max_length=2500)
+    decisions: str = Field(default="", max_length=2000)
     evidence: str = Field(default="No test output recorded.", max_length=1500)
+    unresolved: str = Field(default="", max_length=1500)
+    next_actions: str = Field(default="", max_length=2000)
+    source_agent: Literal["orion", "opencode", "codex", "chatgpt"] = "orion"
+    destination_agent: str = Field(default="all-agents", max_length=80)
+    task_id: str | None = Field(default=None, max_length=128)
+    # Legacy compatibility fields
+    done: str = Field(default="", max_length=2000)
+    next_steps: str = Field(default="", max_length=2000)
+    broken: str = Field(default="", max_length=1500)
+    failed_approaches: str = Field(default="", max_length=1500)
+    verified_knowledge: str = Field(default="", max_length=2000)
+    files_changed: list[str] = Field(default_factory=list, max_length=20)
     verified: bool | None = None
     dispatch_now: bool = True
     wait_for_indexing: bool = False
+
+    @model_validator(mode="after")
+    def _validate_handoff_content(self) -> "HandoffCreateRequest":
+        if not (self.completed or self.done).strip():
+            raise ValueError("Either 'completed' or legacy 'done' is required.")
+        if not (self.next_actions or self.next_steps).strip():
+            raise ValueError("Either 'next_actions' or legacy 'next_steps' is required.")
+        return self
+
+
+class ExchangeMarkerRequest(BaseModel):
+    repo_id: str = Field(..., min_length=1)
+    workspace_id: str | None = None
+    agent_source: Literal["orion", "opencode", "codex", "chatgpt"] = "orion"
+    destination_agent: str = Field(default="all-agents", max_length=80)
+    marker: str = Field(..., min_length=6, max_length=160)
+    content: str = Field(default="", max_length=1200)
+    task_id: str | None = Field(default=None, max_length=128)
+    dispatch_now: bool = True
+    wait_for_indexing: bool = False
+
+
+class SessionSaveRequest(BaseModel):
+    scope: Literal["user", "workspace", "repository"] = "repository"
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    session_id: str = Field(..., min_length=1, max_length=120)
+    title: str = Field(default="ORION agent session", max_length=160)
+    messages: list[dict[str, Any]] = Field(..., min_length=1, max_length=200)
 
 
 class CrossAgentDemoRequest(BaseModel):
@@ -162,6 +206,8 @@ class IntentionUpdateRequest(BaseModel):
 
 
 def _serialize_cfg(cfg: MemoryConfiguration) -> ScopeConfigOut:
+    cfg_json = cfg.config_json if isinstance(cfg.config_json, dict) else {}
+    identity = cfg_json.get("project_identity") if isinstance(cfg_json.get("project_identity"), dict) else None
     return ScopeConfigOut(
         scope=cfg.scope,  # type: ignore[arg-type]
         owner_id=cfg.owner_id,
@@ -175,6 +221,7 @@ def _serialize_cfg(cfg: MemoryConfiguration) -> ScopeConfigOut:
         last_synced_at=cfg.last_synced_at,
         deletion_pending=cfg.deletion_pending,
         deletion_error=cfg.deletion_error,
+        project_identity=identity,
     )
 
 
@@ -186,6 +233,114 @@ def _translate_auth_error(exc: Exception) -> HTTPException:
     if isinstance(exc, ValueError):
         return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     return HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+async def _build_interoperability(
+    *,
+    db: AsyncSession,
+    repo_id: str | None,
+    health: Any,
+    repo_space_id: str | None,
+) -> list[dict[str, Any]]:
+    """Returns truthful per-agent interoperability status.
+
+    ORION can verify its own Geniffy SDK connection. OpenCode and Codex write to the same
+    shared project space through externally configured MCP servers; ChatGPT's official plugin
+    uses browser OAuth and reaches only the owner's personal memory. ORION reports external
+    agents as ``user_action_required`` / ``blocked_by_external_configuration`` with no
+    fabricated "connected" claim until a synced exchange marker authored by that agent is
+    observed in its own sync events.
+    """
+    observed_agents: set[str] = set()
+    if repo_id:
+        rows = (
+            await db.execute(
+                select(MemorySyncEvent).where(
+                    MemorySyncEvent.repo_id == repo_id,
+                    MemorySyncEvent.event_type == MemoryEventType.EXCHANGE_MARKER.value,
+                    MemorySyncEvent.status == "SYNCED",
+                )
+            )
+        ).scalars().all()
+        for row in rows:
+            labels = row.labels_json if isinstance(row.labels_json, dict) else {}
+            agent = str(labels.get("agent_source") or "").strip().lower()
+            if agent:
+                observed_agents.add(agent)
+
+    orion_status = "connected" if health.connected else ("degraded" if health.enabled else "disabled")
+    opencode_verified = "opencode" in observed_agents
+    codex_verified = "codex" in observed_agents
+    chatgpt_verified = "chatgpt" in observed_agents
+    return [
+        {
+            "agent": "orion",
+            "channel": "geniffy_sdk",
+            "status": orion_status,
+            "verified": bool(health.connected),
+            "detail": health.detail or ("Live Geniffy SDK health check passed." if health.connected else health.status),
+            "project_space": repo_space_id,
+        },
+        {
+            "agent": "opencode",
+            "channel": "geniffy_mcp",
+            "status": "connected" if opencode_verified else "user_action_required",
+            "verified": opencode_verified,
+            "detail": (
+                "Synced exchange marker authored by OpenCode observed in the shared project space."
+                if opencode_verified
+                else "Configure OpenCode's Geniffy MCP server with a space-limited key for this "
+                "project space (scripts/create_geniffy_space_key.py) and confirm with an exchange marker."
+            ),
+            "project_space": repo_space_id,
+        },
+        {
+            "agent": "codex",
+            "channel": "geniffy_mcp",
+            "status": "connected" if codex_verified else "user_action_required",
+            "verified": codex_verified,
+            "detail": (
+                "Synced exchange marker authored by Codex observed in the shared project space."
+                if codex_verified
+                else "Configure Codex's geniffy-orion MCP server with a space-limited key for this "
+                "project space, disable the personal-memory Geniffy plugin for ORION work, and confirm "
+                "with an exchange marker."
+            ),
+            "project_space": repo_space_id,
+        },
+        {
+            "agent": "chatgpt",
+            "channel": "geniffy_mcp",
+            "status": "connected" if chatgpt_verified else "blocked_by_external_configuration",
+            "verified": chatgpt_verified,
+            "detail": (
+                "Synced exchange marker authored by ChatGPT observed in the shared project space."
+                if chatgpt_verified
+                else "ChatGPT's official Geniffy plugin uses browser OAuth, which reaches only the "
+                "owner's personal memory and exposes no space argument; an explicit bridge/relay is "
+                "required to reach this project space. Confirm with a shared-space exchange marker."
+            ),
+            "project_space": repo_space_id,
+        },
+    ]
+
+
+def _project_identity_for(
+    *,
+    repo: Repository | None,
+    cfg: MemoryConfiguration | None,
+    environment: str,
+) -> dict[str, Any] | None:
+    if repo is None or cfg is None:
+        return None
+    identity = build_repository_identity(
+        orion_repository_id=repo.id,
+        repository_name=repo.full_name,
+        github_repository_id=repo.github_repo_id,
+        environment=environment,
+        geniffy_space_id=cfg.space_id,
+    )
+    return identity.model_dump(mode="json")
 
 
 async def _load_authorized_configs(
@@ -262,6 +417,27 @@ async def get_memory_status(
     retrieval_times = [c.last_retrieval_at for c in scopes.values() if c and c.last_retrieval_at]
     sync_times = [c.last_synced_at for c in scopes.values() if c and c.last_synced_at]
 
+    repo_cfg = None
+    repo_row = None
+    if resolved_repo_id:
+        repo_cfg = (
+            await db.execute(
+                select(MemoryConfiguration).where(
+                    MemoryConfiguration.scope == MemoryScope.REPOSITORY.value,
+                    MemoryConfiguration.owner_id == resolved_repo_id,
+                )
+            )
+        ).scalar_one_or_none()
+        repo_row = await db.get(Repository, resolved_repo_id)
+    project_identity = _project_identity_for(
+        repo=repo_row, cfg=repo_cfg, environment=health.environment
+    )
+    active_project_space = (
+        (repo_cfg.space_id if repo_cfg is not None else None)
+        or (scopes["workspace"].space_id if scopes.get("workspace") else None)
+        or (scopes["user"].space_id if scopes.get("user") else None)
+    )
+
     return MemoryStatusResponse(
         backend_enabled=health.enabled,
         configured=health.configured,
@@ -274,6 +450,14 @@ async def get_memory_status(
         last_synced_at=max(sync_times) if sync_times else None,
         sync_counts=sync_counts,
         scopes=scopes,
+        project_identity=project_identity,
+        active_project_space=active_project_space,
+        interoperability=await _build_interoperability(
+            db=db,
+            repo_id=resolved_repo_id,
+            health=health,
+            repo_space_id=repo_cfg.space_id if repo_cfg is not None else None,
+        ),
     )
 
 
@@ -828,7 +1012,7 @@ async def create_session_handoff(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """Saves a structured engineering session handoff (DONE/NEXT/BROKEN/FAILED/VERIFIED) to Geniffy."""
+    """Saves a seven-section structured engineering handoff to the shared Geniffy project space."""
     try:
         owner_id, ws_id, r_id, repo_full_name = await authorize_scope(
             db,
@@ -840,6 +1024,14 @@ async def create_session_handoff(
     except Exception as exc:
         raise _translate_auth_error(exc) from exc
 
+    repo_row = await db.get(Repository, owner_id)
+    svc = get_memory_service()
+    identity = build_repository_identity(
+        orion_repository_id=owner_id,
+        repository_name=repo_full_name or owner_id,
+        github_repository_id=repo_row.github_repo_id if repo_row else None,
+        environment=svc.client.environment,
+    )
     ver_status = (
         VerificationStatus.VERIFIED
         if body.verified is True
@@ -850,13 +1042,21 @@ async def create_session_handoff(
         branch=body.branch,
         commit_sha=body.commit_sha,
         session_id=body.session_id,
-        done=body.done,
-        next_steps=body.next_steps,
-        broken=body.broken,
-        failed_approaches=body.failed_approaches,
-        verified_knowledge=body.verified_knowledge,
+        context=body.context,
+        objective=body.objective,
+        completed=body.completed or body.done,
+        decisions=body.decisions or body.failed_approaches,
+        evidence=body.evidence or body.verified_knowledge,
+        unresolved=body.unresolved or body.broken,
+        next_actions=body.next_actions or body.next_steps,
+        source_agent=body.source_agent,
+        destination_agent=body.destination_agent,
+        project_id=identity.project_id,
+        repository_id=identity.repository_id,
+        repository_url=identity.repository_url,
+        task_id=body.task_id,
         files_changed=body.files_changed,
-        evidence=body.evidence,
+        verified_knowledge=body.verified_knowledge,
         verification_status=ver_status,
     )
     event_row = await enqueue_session_handoff_event(
@@ -892,7 +1092,166 @@ async def create_session_handoff(
         "external_source_id": event_row.external_source_id,
         "last_error": event_row.last_error,
         "dispatch": dispatch_summary,
+        "project_identity": identity.model_dump(mode="json"),
+        "source_agent": handoff.source_agent if isinstance(handoff.source_agent, str) else handoff.source_agent.value,
+        "destination_agent": handoff.destination_agent,
+        "sections": [
+            "Context",
+            "Objective",
+            "Completed",
+            "Decisions",
+            "Evidence",
+            "Unresolved",
+            "Next actions",
+        ],
     }
+
+
+@router.post("/exchange")
+async def record_agent_exchange_marker(
+    body: ExchangeMarkerRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Writes a unique cross-agent exchange marker into the authorized shared project space."""
+    try:
+        owner_id, ws_id, r_id, repo_full_name = await authorize_scope(
+            db,
+            user=current_user,
+            scope=MemoryScope.REPOSITORY,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    marker = body.marker.strip()
+    content = body.content.strip() or (
+        f"Cross-agent exchange marker {marker} authored by {body.agent_source} "
+        f"for {body.destination_agent}."
+    )
+    event_row = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=owner_id,
+        requested_event_type=MemoryEventType.EXCHANGE_MARKER,
+        source_ref=f"exchange:{body.agent_source}:{marker}"[:128],
+        title=f"[Exchange Marker] {marker}"[:160],
+        summary=content,
+        repository=repo_full_name or owner_id,
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=owner_id,
+        agent_source=body.agent_source,
+        memory_type=MemoryEventType.EXCHANGE_MARKER.value,
+        task_id=body.task_id,
+        extra_labels={
+            "exchange_marker": marker,
+            "destination_agent": body.destination_agent,
+        },
+    )
+    if event_row is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Exchange marker rejected by sanitization or repository memory is disabled/pending deletion.",
+        )
+    await db.commit()
+
+    dispatch_summary: dict[str, int] | None = None
+    if body.dispatch_now and get_settings().geniffy_enabled:
+        dispatch_summary = await process_pending_memory_sync_events(
+            db,
+            limit=5,
+            event_id=event_row.id,
+            wait_for_indexing=body.wait_for_indexing,
+        )
+        await db.commit()
+        await db.refresh(event_row)
+
+    return {
+        "event_id": event_row.id,
+        "status": event_row.status,
+        "space_id": event_row.space_id,
+        "external_source_id": event_row.external_source_id,
+        "last_error": event_row.last_error,
+        "dispatch": dispatch_summary,
+        "agent_source": body.agent_source,
+        "destination_agent": body.destination_agent,
+        "memory_type": MemoryEventType.EXCHANGE_MARKER.value,
+        "marker": marker,
+        "queued": event_row.status in {"PENDING", "PROCESSING", "FAILED"},
+        "synced": event_row.status == "SYNCED",
+    }
+
+
+@router.post("/session/save")
+async def save_agent_session(
+    body: SessionSaveRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Persists sanitized agent session turns into the authorized Geniffy space via session().save()."""
+    scope_enum = MemoryScope(body.scope)
+    try:
+        owner_id, ws_id, r_id, repo_full_name = await authorize_scope(
+            db,
+            user=current_user,
+            scope=scope_enum,
+            workspace_id=body.workspace_id,
+            repo_id=body.repo_id,
+        )
+    except Exception as exc:
+        raise _translate_auth_error(exc) from exc
+
+    svc = get_memory_service()
+    if not svc.client.enabled or (not svc.client.is_configured and svc.client._client_factory is None):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Geniffy is disabled or not configured; session was not persisted remotely.",
+        )
+
+    labels: dict[str, str] = {"agent_source": "orion", "memory_type": "session.transcript"}
+    if r_id and repo_full_name:
+        repo_row = await db.get(Repository, r_id)
+        identity = build_repository_identity(
+            orion_repository_id=r_id,
+            repository_name=repo_full_name,
+            github_repository_id=repo_row.github_repo_id if repo_row else None,
+            environment=svc.client.environment,
+        )
+        labels.update(
+            {
+                "project_id": identity.project_id,
+                "repository_id": identity.repository_id,
+                "repository_name": identity.repository_name,
+                "repository_url": identity.repository_url,
+            }
+        )
+    try:
+        result = await svc.save_session_messages(
+            scope=scope_enum,
+            owner_id=owner_id,
+            session_id=body.session_id,
+            messages=body.messages,
+            title=body.title,
+            labels=labels,
+        )
+    except OrionMemoryError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    await record_memory_audit(
+        db,
+        scope=scope_enum,
+        owner_id=owner_id,
+        operation="memory.session.saved",
+        status="succeeded" if result.get("messages_saved") else "skipped",
+        user_id=current_user.id,
+        workspace_id=ws_id,
+        repo_id=r_id,
+        detail=f"Saved {result.get('messages_saved', 0)} session message(s) to Geniffy.",
+    )
+    await db.commit()
+    return result
 
 
 @router.post("/demo/cross-agent")
@@ -973,6 +1332,16 @@ async def run_cross_agent_continuity_demo(
         repository=repo_name,
         branch="main",
         session_id=agent_a_session,
+        context=f"Agent A session {agent_a_session} reproduced and verified a fix for '{body.issue_title}'.",
+        objective=f"Resolve '{body.issue_title}' safely and hand off verified knowledge to the next agent.",
+        completed=f"Diagnosed and verified fix for '{body.issue_title}' in Agent A session {agent_a_session}.",
+        decisions=(
+            "Rejected unbounded retry loop (failed load test, exit=1); adopted pool_pre_ping=True with 15s timeout."
+        ),
+        unresolved="Staging worker env var documentation still needs timeout audit.",
+        next_actions="Verify staging worker timeout config matches 15s pool policy and monitor metrics.",
+        source_agent="orion",
+        destination_agent="all-agents",
         done=f"Diagnosed and verified fix for '{body.issue_title}' in Agent A session {agent_a_session}.",
         next_steps="Verify staging worker timeout config matches 15s pool policy and monitor metrics.",
         broken="Staging worker env var documentation still needs timeout audit.",

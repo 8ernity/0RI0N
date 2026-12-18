@@ -125,10 +125,6 @@ def build_bounded_prompt_context(
             timeline_present = True
             body_parts.append("Timeline & State:\n" + clean_timeline[: min(900, budget_left)])
 
-        clean_timeline = strip_prompt_injection_lines(getattr(sc, "timeline_summary", "") or "")
-        if clean_timeline:
-            body_parts.append("Timeline & Open Intentions:\n" + clean_timeline[: min(900, budget_left)])
-
         unique_items = filter_and_deduplicate_items(sc.items, max_items=8)
         for item in unique_items:
             norm = re.sub(r"\s+", " ", item.text.lower()).strip()
@@ -149,6 +145,9 @@ def build_bounded_prompt_context(
                 tag_parts.append(ev_type)
             if ver_status:
                 tag_parts.append(ver_status.upper())
+            agent_provenance = item.labels.get("agent_source") or item.labels.get("source_agent")
+            if agent_provenance:
+                tag_parts.append(f"agent={agent_provenance}")
             if item.status == "clash":
                 tag_parts.append("CONFLICTING_NOTE_VERIFY")
 
@@ -162,6 +161,7 @@ def build_bounded_prompt_context(
                         "event_type": ev_type or item.kind,
                         "verification": ver_status or item.status,
                         "title": (item.source_title or item.text[:80]).strip(),
+                        "agent_source": (item.labels.get("agent_source") or "").strip(),
                     }
                 )
 

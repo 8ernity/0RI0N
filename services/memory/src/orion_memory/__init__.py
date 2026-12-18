@@ -22,7 +22,11 @@ from orion_memory.exceptions import (
 from orion_memory.identifiers import (
     build_external_id,
     build_idempotency_key,
+    build_project_id,
+    build_repository_identity,
     build_space_id,
+    normalize_repository_name,
+    normalize_repository_url,
     validate_space_id,
 )
 from orion_memory.ingestion import (
@@ -38,7 +42,9 @@ from orion_memory.retrieval import (
 )
 from orion_memory.sanitization import sanitize_engineering_payload, sanitize_text
 from orion_memory.schemas import (
+    AgentSource,
     BuiltMemoryContext,
+    EngineeringMemoryMetadata,
     IngestedMemoryPayload,
     MemoryApprovalPolicy,
     MemoryDetailRecord,
@@ -48,7 +54,9 @@ from orion_memory.schemas import (
     MemoryScope,
     MemorySearchResult,
     MemoryUsageSummary,
+    ProjectIdentity,
     ProjectMemoryHighlights,
+    RepositoryIdentity,
     RetrievedScopeContext,
     SanitizationResult,
     SkillRecord,
@@ -56,11 +64,14 @@ from orion_memory.schemas import (
     StructuredHandoffPayload,
     TimelineStateSnapshot,
     VerificationStatus,
+    VisibilityScope,
 )
 from orion_memory.service import MemoryService
 
 __all__ = [
+    "AgentSource",
     "BuiltMemoryContext",
+    "EngineeringMemoryMetadata",
     "GeniffyMemoryClient",
     "IngestedMemoryPayload",
     "MEMORY_BOUNDARY_HEADER",
@@ -82,7 +93,9 @@ __all__ = [
     "MemoryUsageSummary",
     "MemoryValidationError",
     "OrionMemoryError",
+    "ProjectIdentity",
     "ProjectMemoryHighlights",
+    "RepositoryIdentity",
     "RetrievedScopeContext",
     "SanitizationResult",
     "SkillRecord",
@@ -90,16 +103,21 @@ __all__ = [
     "StructuredHandoffPayload",
     "TimelineStateSnapshot",
     "VerificationStatus",
+    "VisibilityScope",
     "build_bounded_prompt_context",
     "build_external_id",
     "build_idempotency_key",
     "build_ingested_payload",
+    "build_project_id",
+    "build_repository_identity",
     "build_space_id",
     "classify_engineering_event",
     "filter_and_deduplicate_items",
     "has_confirmed_failure_evidence",
     "has_positive_verification_evidence",
     "normalize_geniffy_error",
+    "normalize_repository_name",
+    "normalize_repository_url",
     "render_handoff_document",
     "render_memory_document",
     "sanitize_engineering_payload",

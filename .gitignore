@@ -60,6 +60,7 @@ yarn-error.log*
 .env
 .env*
 !.env.example
+.mcp.json
 *.pem
 *.key
 *.cert
@@ -96,6 +97,7 @@ apps/web/public/landing/
 docs/*.json
 
 # Internal Audit, Verification, Fix Logs & Historical Plans (kept local only)
+docs/BUILDATHON_VIDEO_SCRIPT.md
 GITHUB_RECOVERY_STATUS.md
 docs/ORION_COMPLETE_REMEDIATION_REPORT.md
 docs/ORION_IDE_VERIFICATION_REPORT.md

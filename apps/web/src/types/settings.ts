@@ -278,6 +278,26 @@ export interface DeviceStorageStats {
 export type MemoryScope = "user" | "workspace" | "repository";
 export type MemoryApprovalPolicy = "auto_verified_only" | "auto_all_sanitized" | "manual_approval";
 
+export interface MemoryProjectIdentity {
+  project_id: string;
+  repository_id: string;
+  github_repository_id?: string | null;
+  repository_name: string;
+  repository_url: string;
+  geniffy_space_id: string;
+  environment: string;
+  visibility_scope: string;
+}
+
+export interface MemoryAgentInteroperability {
+  agent: string;
+  channel: string;
+  status: string;
+  verified: boolean;
+  detail: string;
+  project_space?: string | null;
+}
+
 export interface MemoryScopeConfig {
   scope: MemoryScope;
   owner_id: string;
@@ -291,6 +311,7 @@ export interface MemoryScopeConfig {
   last_synced_at?: string | null;
   deletion_pending: boolean;
   deletion_error?: string | null;
+  project_identity?: MemoryProjectIdentity | null;
 }
 
 export interface MemoryStatusResponse {
@@ -311,6 +332,9 @@ export interface MemoryStatusResponse {
     awaiting_approval: number;
   };
   scopes: Record<MemoryScope, MemoryScopeConfig | null>;
+  project_identity?: MemoryProjectIdentity | null;
+  active_project_space?: string | null;
+  interoperability?: MemoryAgentInteroperability[];
 }
 
 export interface MemoryItemRecord {

@@ -988,12 +988,23 @@ def _distill_session_handoff(
         commit_sha=session.pinned_commit_sha,
         files_changed=files_changed[:20],
         session_id=session.id,
+        context=(
+            f"ORION chat session '{session.title}' with {len(messages)} message(s); "
+            f"repository {repo.full_name if repo else 'not repository-bound'}."
+        ),
+        objective=first_user,
+        completed=done_summary,
+        decisions=failed_text,
+        evidence=", ".join(passed_notes or failed_notes) or "Conversational summary only",
+        unresolved="; ".join(failed_notes[:3]) if failed_notes else "None reported",
+        next_actions=next_steps,
+        source_agent="orion",
+        destination_agent="all-agents",
         done=done_summary,
         next_steps=next_steps,
         broken="; ".join(failed_notes[:3]) if failed_notes else "None reported",
         failed_approaches=failed_text,
         verified_knowledge=verified_text,
-        evidence=", ".join(passed_notes or failed_notes) or "Conversational summary only",
         verification_status=ver_status,
     )
 

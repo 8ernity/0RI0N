@@ -9,6 +9,8 @@ from geniffy._errors import APIConnectionError, AuthenticationError, RateLimitEr
 from orion_api.config import Settings
 from orion_memory import (
     MEMORY_BOUNDARY_HEADER,
+    AgentSource,
+    EngineeringMemoryMetadata,
     GeniffyMemoryClient,
     MemoryAuthError,
     MemoryCircuitOpenError,
@@ -23,11 +25,18 @@ from orion_memory import (
     RetrievedScopeContext,
     StructuredHandoffPayload,
     VerificationStatus,
+    VisibilityScope,
     build_bounded_prompt_context,
     build_external_id,
+    build_ingested_payload,
+    build_project_id,
+    build_repository_identity,
     build_space_id,
     classify_engineering_event,
+    normalize_repository_name,
+    normalize_repository_url,
     render_handoff_document,
+    render_memory_document,
     sanitize_engineering_payload,
     should_remember_event,
     strip_prompt_injection_lines,
@@ -614,3 +623,144 @@ async def test_skills_and_timeline_sanitization_and_injection_guard() -> None:
     )
     assert closed == [19]
     assert intention_updates == [(19, "done")]
+
+
+def test_canonical_project_identity_normalizes_urls_and_maps_space() -> None:
+    assert normalize_repository_name("https://github.com/8ernity/ORION.git") == "8ernity/ORION"
+    assert normalize_repository_name("git@github.com:8ernity/ORION.git") == "8ernity/ORION"
+    assert normalize_repository_url("git@github.com:8ernity/ORION.git") == "https://github.com/8ernity/ORION"
+    assert normalize_repository_url("https://github.com/8ernity/ORION/") == "https://github.com/8ernity/ORION"
+
+    id_a = build_repository_identity(
+        orion_repository_id="repo-db-1",
+        repository_name="8ernity/ORION",
+        repository_url="git@github.com:8ernity/ORION.git",
+        github_repository_id=123456,
+        environment="staging",
+    )
+    id_b = build_repository_identity(
+        orion_repository_id="repo-db-2",  # ORION row moved/recreated; GitHub ID is canonical
+        repository_name="https://github.com/8ernity/ORION",
+        github_repository_id="123456",
+        environment="staging",
+    )
+    assert id_a.project_id == id_b.project_id == build_project_id(github_repository_id=123456)
+    assert id_a.repository_url == "https://github.com/8ernity/ORION"
+    assert id_a.geniffy_space_id == build_space_id(
+        MemoryScope.REPOSITORY, "repo-db-1", environment="staging"
+    )
+    assert id_a.visibility_scope == VisibilityScope.REPOSITORY
+
+    explicit = build_repository_identity(
+        orion_repository_id="repo-db-1",
+        repository_name="8ernity/ORION",
+        github_repository_id=123456,
+        environment="staging",
+        geniffy_space_id="staging_repository_custom-space",
+    )
+    assert explicit.geniffy_space_id == "staging_repository_custom-space"
+
+
+def test_unified_memory_metadata_maps_to_supported_labels_and_renders() -> None:
+    payload, skip = build_ingested_payload(
+        scope=MemoryScope.REPOSITORY,
+        requested_event_type=MemoryEventType.REPAIR_FAILED,
+        source_ref="run:42",
+        title="Naive retry loop failed",
+        summary="Unbounded retries exhausted the async connection pool during load test.",
+        repository="8ernity/ORION",
+        repository_id="repo-42",
+        project_id="orion-project-fixed",
+        repository_name="8ernity/ORION",
+        repository_url="https://github.com/8ernity/ORION",
+        branch="main",
+        agent_source=AgentSource.OPENCODE,
+        task_id="task-42",
+        session_id="sess-42",
+        related_memory_ids=["memory:7"],
+        visibility_scope=VisibilityScope.SHARED_PROJECT,
+        commit_sha="a" * 40,
+        verification="pytest failed exit=1",
+        evidence={"tests_status": "failed"},
+    )
+    assert skip is None and payload is not None
+    labels = payload.labels
+    for key in (
+        "project_id",
+        "repository_id",
+        "repository_name",
+        "repository_url",
+        "branch",
+        "commit_sha",
+        "agent_source",
+        "memory_type",
+        "created_at",
+        "task_id",
+        "session_id",
+        "confidence",
+        "verification_status",
+        "related_memory_ids",
+        "visibility_scope",
+    ):
+        assert key in labels, key
+    assert labels["agent_source"] == "opencode"
+    assert labels["visibility_scope"] == "shared_project"
+    assert labels["project_id"] == "orion-project-fixed"
+    assert payload.metadata is not None and payload.metadata.agent_source == AgentSource.OPENCODE
+    rendered = render_memory_document(payload)
+    assert rendered.blocked is False
+    assert "Agent Source: opencode" in rendered.text
+    assert "Visibility Scope: shared_project" in rendered.text
+    assert "Verification Status: failed" in rendered.text
+
+
+def test_exchange_marker_event_is_preserved_and_handoff_has_required_sections() -> None:
+    ev, status, _, _ = classify_engineering_event(
+        requested_event_type=MemoryEventType.EXCHANGE_MARKER,
+        scope=MemoryScope.REPOSITORY,
+        title="Exchange marker OPCODE-READY-123",
+        summary="Marker written by OpenCode for ChatGPT in shared project space.",
+    )
+    assert ev == MemoryEventType.EXCHANGE_MARKER
+    assert status == VerificationStatus.HISTORICAL
+
+    handoff = StructuredHandoffPayload(
+        repository="8ernity/ORION",
+        branch="main",
+        context="Shared project memory paused after integration testing.",
+        objective="Verify cross-agent continuity with seven structured sections.",
+        completed="Implemented metadata and exchange marker endpoint.",
+        decisions="Rejected a second memory store; Geniffy remains source of truth.",
+        evidence="pytest unit suite passed.",
+        unresolved="ChatGPT connector remains user-configured.",
+        next_actions="Run fresh-session retrieval in OpenCode and ChatGPT.",
+        source_agent="opencode",
+        destination_agent="chatgpt",
+        project_id="orion-project-123",
+        repository_id="repo-1",
+        repository_url="https://github.com/8ernity/ORION",
+        verification_status=VerificationStatus.HISTORICAL,
+    )
+    rendered = render_handoff_document(handoff)
+    assert rendered.blocked is False
+    for heading in (
+        "### Context",
+        "### Objective",
+        "### Completed",
+        "### Decisions",
+        "### Evidence",
+        "### Unresolved",
+        "### Next actions",
+    ):
+        assert heading in rendered.text, heading
+    assert "Source Agent: opencode" in rendered.text
+    assert "Destination Agent: chatgpt" in rendered.text
+    assert rendered.metadata.get("agent_source") == "opencode"
+    assert rendered.metadata.get("destination_agent") == "chatgpt"
+    assert rendered.metadata.get("project_id") == "orion-project-123"
+
+    # Metadata model normalizes unknown/blank values safely.
+    meta = EngineeringMemoryMetadata(agent_source=AgentSource.CHATGPT, related_memory_ids=["a", "", "b"])
+    labels = meta.to_labels()
+    assert labels["agent_source"] == "chatgpt"
+    assert labels["related_memory_ids"] == "a,b"
