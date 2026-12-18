@@ -885,6 +885,11 @@ class OrchestrationEngine:
                         user_id=actor_user_id,
                         workspace_id=workspace_id,
                     )
-        except Exception:
-            # Geniffy sync preparation must never abort run finalization.
+        except Exception as exc:  # noqa: BLE001 - Geniffy sync must never abort run finalization
+            # Record the failure without leaking credentials; the run itself stays finalized.
+            logger.warning(
+                "Could not queue engineering memory for run %s: %s",
+                state.run_id,
+                type(exc).__name__,
+            )
             return

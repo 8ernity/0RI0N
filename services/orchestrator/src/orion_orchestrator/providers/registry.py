@@ -8,6 +8,7 @@ import time
 from typing import Any, AsyncGenerator
 
 from dotenv import find_dotenv, load_dotenv
+from orion_api.logging import redact_string
 
 from orion_orchestrator.providers.anthropic import AnthropicAdapter
 from orion_orchestrator.providers.base import (
@@ -218,6 +219,19 @@ class ProviderRegistry:
             )
         return results
 
+    @staticmethod
+    def _dedupe_candidates(candidates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Each provider/model pair is attempted at most once per call."""
+        seen: set[tuple[str, str]] = set()
+        unique: list[tuple[str, str]] = []
+        for prov_name, mod_name in candidates:
+            key = (prov_name.strip().lower(), mod_name.strip())
+            if not key[0] or not key[1] or key in seen:
+                continue
+            seen.add(key)
+            unique.append((key[0], key[1]))
+        return unique
+
     async def complete_with_fallback(
         self,
         *,
@@ -230,8 +244,8 @@ class ProviderRegistry:
         max_tokens: int = 4096,
         timeout_s: float = 60.0,
     ) -> ModelResponse:
-        """Attempt primary provider and automatically route to fallback chain on retryable failure."""
-        candidates = [(primary_provider, primary_model)]
+        """Attempt primary provider and route through a finite deduplicated fallback chain."""
+        raw_candidates = [(primary_provider, primary_model)]
         has_images = has_image_parts(messages)
         if fallback_chain:
             needs_tools = bool(tools)
@@ -240,7 +254,8 @@ class ProviderRegistry:
                 for p, m in fallback_chain
                 if model_supports_requirements(p, m, needs_tools=needs_tools, needs_vision=has_images)
             ]
-            candidates.extend(filtered)
+            raw_candidates.extend(filtered)
+        candidates = self._dedupe_candidates(raw_candidates)[:8]
 
         last_error: Exception | None = None
 
@@ -267,14 +282,20 @@ class ProviderRegistry:
                 )
                 return resp
             except ModelProviderError as mpe:
+                safe_message = redact_string(mpe.message)
+                mpe.message = safe_message
+                mpe.args = (safe_message,)
                 last_error = mpe
                 if mpe.category in (
                     ErrorCategory.AUTHENTICATION,
                     ErrorCategory.QUOTA_EXHAUSTED,
                     ErrorCategory.RATE_LIMIT,
                 ):
-                    if mpe.cooldown_seconds > 0:
-                        self.set_cooldown(prov_name, mpe.cooldown_seconds)
+                    floor = 30.0 if mpe.category in (
+                        ErrorCategory.AUTHENTICATION,
+                        ErrorCategory.QUOTA_EXHAUSTED,
+                    ) else 5.0
+                    self.set_cooldown(prov_name, max(mpe.cooldown_seconds, floor))
                 elif mpe.cooldown_seconds > 0 or mpe.category in (
                     ErrorCategory.SERVER_ERROR,
                     ErrorCategory.NETWORK_TIMEOUT,
@@ -288,11 +309,16 @@ class ProviderRegistry:
                     prov_name,
                     mod_name,
                     mpe.category,
-                    mpe.message,
+                    safe_message,
                 )
             except Exception as exc:
                 last_error = exc
-                logger.warning("Model %s/%s encountered unexpected error: %s", prov_name, mod_name, exc)
+                logger.warning(
+                    "Model %s/%s encountered unexpected error: %s",
+                    prov_name,
+                    mod_name,
+                    redact_string(str(exc)),
+                )
                 self.set_model_cooldown(prov_name, mod_name, 15.0)
 
         if last_error:
@@ -312,9 +338,10 @@ class ProviderRegistry:
         timeout_s: float = 60.0,
     ) -> AsyncGenerator[StreamChunk, None]:
         """Stream response with immediate failover if connection fails before first chunk."""
-        candidates = [(primary_provider, primary_model)]
+        raw_candidates = [(primary_provider, primary_model)]
         if fallback_chain:
-            candidates.extend(fallback_chain)
+            raw_candidates.extend(fallback_chain)
+        candidates = self._dedupe_candidates(raw_candidates)[:8]
 
         for prov_name, mod_name in candidates:
             if not self.is_model_available(prov_name, mod_name):
@@ -344,14 +371,21 @@ class ProviderRegistry:
                         ErrorCategory.QUOTA_EXHAUSTED,
                         ErrorCategory.RATE_LIMIT,
                     ):
-                        if exc.cooldown_seconds > 0:
-                            self.set_cooldown(prov_name, exc.cooldown_seconds)
+                        floor = 30.0 if exc.category in (
+                            ErrorCategory.AUTHENTICATION,
+                            ErrorCategory.QUOTA_EXHAUSTED,
+                        ) else 5.0
+                        self.set_cooldown(prov_name, max(exc.cooldown_seconds, floor))
                     else:
                         self.set_model_cooldown(prov_name, mod_name, max(exc.cooldown_seconds, 30.0))
                 # If we already sent chunks to client, we cannot cleanly switch providers mid-stream
                 if yielded_any:
                     raise
-                logger.warning("Stream failed on %s before chunks. Trying next candidate...", prov_name)
+                logger.warning(
+                    "Stream failed on %s before chunks (%s). Trying next candidate...",
+                    prov_name,
+                    redact_string(str(exc)),
+                )
 
 
 # Singleton instance

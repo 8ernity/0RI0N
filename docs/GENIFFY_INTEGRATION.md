@@ -147,7 +147,10 @@ Canonical handoff fields: `context`, `objective`, `completed`, `decisions`, `evi
 - **Prompt injection**: retrieved memories are untrusted data inside an explicit boundary header; directive lines are stripped; live repo state must be re-verified.
 - **Correction / forget**: existing `PATCH` correct, `DELETE` item, scope forget/export routes enforce authorization and write `memory_operation_audits`; Geniffy corrections keep history.
 - **Outdated markers**: classification separates historical/unverified notes; retrieval tags verification status and conflicting notes (`clash` -> `CONFLICTING_NOTE_VERIFY`).
-- **Truthfulness**: status never claims a connection or agent linkage that is not verified.
+- **Truthfulness**: status never claims a connection or agent linkage that is not verified. The Settings handoff form only reports success when the sync event reaches `SYNCED`; queued or failed events show the real status and keep the form text.
+- **Retrieval ranking**: within each authorized scope, retrieved memories are ranked verified-first and newest-first (`created_at`/`said_at`/`learned_at`), so a newer verified implementation is placed before an older PR reference for the same `task_id`. Prompt lines include `task=` and `recorded=` tags; repository scope still outranks workspace, which outranks user.
+- **Approval and retry safety**: `POST /api/v1/memory/sync/retry` requires workspace owner/admin role to re-queue or approve workspace/repository events; plain members can only retry their own user-scope events. Explicit event dispatch never re-sends an already `SYNCED` event or bypasses `AWAITING_APPROVAL`.
+- **Crash recovery**: events left in `PROCESSING` by an interrupted worker are re-claimed only after a stale timeout (default 900s) so active concurrent workers are not duplicated.
 
 ---
 

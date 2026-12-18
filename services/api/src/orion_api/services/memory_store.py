@@ -682,12 +682,14 @@ async def process_pending_memory_sync_events(
     *,
     limit: int = 25,
     event_id: str | None = None,
+    event_ids: list[str] | None = None,
     memory_service: MemoryService | None = None,
     max_attempts: int | None = None,
     wait_for_indexing: bool = False,
     wait_timeout_seconds: float = 30.0,
+    stale_processing_seconds: float = 900.0,
 ) -> dict[str, int]:
-    """Dispatches due PENDING/FAILED MemorySyncEvent records to Geniffy asynchronously."""
+    """Dispatches due PENDING/FAILED and interrupted PROCESSING records to Geniffy."""
     settings = get_settings()
     svc = memory_service or get_memory_service(settings)
     if not svc.client.enabled:
@@ -695,21 +697,43 @@ async def process_pending_memory_sync_events(
 
     cap_attempts = max(1, max_attempts if max_attempts is not None else settings.geniffy_max_retries)
     now = datetime.utcnow()
+    stale_cutoff = now - timedelta(seconds=max(60.0, float(stale_processing_seconds)))
     stmt = select(MemorySyncEvent)
-    if event_id:
+    if event_ids:
+        stmt = stmt.where(MemorySyncEvent.id.in_(event_ids))
+    elif event_id:
         stmt = stmt.where(MemorySyncEvent.id == event_id)
     else:
         stmt = stmt.where(
             or_(
                 MemorySyncEvent.status == "PENDING",
                 and_(MemorySyncEvent.status == "FAILED", MemorySyncEvent.next_retry_at <= now),
+                and_(
+                    MemorySyncEvent.status == "PROCESSING",
+                    or_(
+                        MemorySyncEvent.last_attempted_at.is_(None),
+                        MemorySyncEvent.last_attempted_at <= stale_cutoff,
+                    ),
+                ),
             )
         )
     stmt = stmt.order_by(MemorySyncEvent.created_at.asc()).limit(limit)
     rows: list[MemorySyncEvent] = list((await db.execute(stmt)).scalars().all())
 
-    summary = {"processed": 0, "synced": 0, "failed": 0, "dead_letter": 0}
+    summary = {"processed": 0, "synced": 0, "failed": 0, "dead_letter": 0, "skipped": 0}
     for row in rows:
+        # Explicit dispatch must never re-send an already synced event or bypass a
+        # human approval gate by treating AWAITING_APPROVAL as retryable.
+        if row.status not in ("PENDING", "FAILED", "PROCESSING"):
+            summary["skipped"] += 1
+            continue
+        if (
+            row.status == "PROCESSING"
+            and event_id is None
+            and row.last_attempted_at is not None
+            and row.last_attempted_at > stale_cutoff
+        ):
+            continue
         summary["processed"] += 1
         row.status = "PROCESSING"
         row.attempt_count += 1

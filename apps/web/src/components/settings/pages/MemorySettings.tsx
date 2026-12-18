@@ -600,14 +600,19 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
         dispatch_now: true,
         wait_for_indexing: true,
       });
+      const synced = res.status === "SYNCED";
       setFeedback({
-        ok: true,
-        text: `Structured handoff status: ${res.status} (space ${res.space_id}).`,
+        ok: synced,
+        text: synced
+          ? `Structured handoff synced (space ${res.space_id}).`
+          : `Structured handoff not confirmed remotely yet (status: ${res.status}${res.last_error ? ` — ${res.last_error}` : ""}).`,
       });
-      setHandoffDone("");
-      setHandoffNext("");
-      setHandoffFailed("");
-      setHandoffVerified("");
+      if (synced) {
+        setHandoffDone("");
+        setHandoffNext("");
+        setHandoffFailed("");
+        setHandoffVerified("");
+      }
       await loadOverview(workspaceId || undefined, repoId || undefined);
       await loadInspection(activeScope, searchQuery);
     } catch (err) {

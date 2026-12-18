@@ -162,3 +162,28 @@ Each benchmark run emits `benchmark-results.json` + `benchmark-summary.md` with 
 - **UX:** advisory readiness status visually distinguished from actual GitHub required check status; approvals include immutable argument previews.
 
 Record test outcome, fixture version, source commit, scanner version, model/provider version, budgets, failure reason and artifact SHA. Never substitute a successful explanation for a successful command result.
+
+## 12. Reliability hardening checkpoint (2026-12-18)
+
+Focused fixes verified on branch `fix/orion-reliability-hardening` (base `bbe4ca3`):
+
+- **GitHub broker**: installation tokens track `expires_at` and refresh 120s before expiry; `create_task_branch` only reconciles a 422 when the branch ref really exists; `reconcile_existing_pr` queries `state=open` only; `create_draft_pr` re-reads the created PR from GitHub before returning it as created.
+- **Geniffy memory**: retrieval ranks latest verified records first within each scope; stale `PROCESSING` sync events recover after a timeout while fresh leases are left alone; explicit dispatch skips `SYNCED`/`AWAITING_APPROVAL`; `sync/retry` requires admin/owner to approve shared workspace/repo events; retry dispatch only processes the events it re-queued; handoff UI only shows success after `SYNCED`.
+- **CI workflows**: all third-party GitHub Actions are pinned to commit SHAs.
+
+Commands and results recorded for this checkpoint:
+
+| Check | Command | Result |
+|---|---|---|
+| Unit baseline (before changes) | `uv run pytest tests/unit -q` | PASS (182) |
+| Integration baseline (before changes) | `uv run pytest tests/integration -q` | PASS (258 passed, 2 skipped live-geniffy, 715s) |
+| Unit after changes | `uv run pytest tests/unit -q` | PASS (190) |
+| Integration after changes | `uv run pytest tests/integration -q` | PASS (262 passed, 2 skipped live-geniffy, 395s) |
+| Reliability unit regressions | `uv run pytest tests/unit/test_reliability_fixes.py -q` | PASS (8) |
+| Ruff (changed Python paths) | `uv run ruff check <changed paths>` | PASS |
+| Frontend typecheck and lint | `cd apps/web && npm run typecheck && npm run lint` | PASS |
+| Mypy | `uv run mypy packages services scripts tests` | FAIL (pre-existing errors; no new errors in `test_reliability_fixes.py`) |
+| Workflow YAML parse | `yaml.safe_load` over `.github/workflows/*.yml` | PASS (5 files) |
+| Live GitHub / live Geniffy / live provider E2E | not executed | NOT_RUN |
+
+Known limits: live GitHub App, real Geniffy shared-space and live AI-provider scenarios were **not** run here because this environment has no authorized GitHub App installation or MCP session; they remain `NOT_RUN`. The real-broker tests use `httpx.MockTransport` and are labeled as contract tests, not live GitHub verification.

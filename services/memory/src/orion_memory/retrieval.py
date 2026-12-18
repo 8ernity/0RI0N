@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 
 from orion_memory.schemas import (
     BuiltMemoryContext,
@@ -51,13 +52,108 @@ def strip_prompt_injection_lines(text: str) -> str:
     return "\n".join(safe_lines).strip()
 
 
+_VERIFICATION_RANK = {
+    "verified": 0,
+    "failed": 1,
+    "": 2,
+    "unverified": 2,
+    "historical": 3,
+}
+
+
+def _record_verification(item: MemoryRecord) -> str:
+    labels = item.labels or {}
+    return str(labels.get("verification") or labels.get("verification_status") or "").strip().lower()
+
+
+def _parse_timestamp(raw: str | None) -> float:
+    if not raw or not isinstance(raw, str):
+        return 0.0
+    value = raw.strip()
+    if not value:
+        return 0.0
+    try:
+        return float(value)
+    except ValueError:
+        pass
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _record_recency(item: MemoryRecord) -> float:
+    candidates = [
+        (item.labels or {}).get("created_at"),
+        item.said_at,
+        item.learned_at,
+        (item.labels or {}).get("recorded_at"),
+    ]
+    return max((_parse_timestamp(v) for v in candidates), default=0.0)
+
+
+def _safe_label(value: str | None, *, limit: int = 40) -> str:
+    if not value:
+        return ""
+    return strip_prompt_injection_lines(str(value))[:limit].strip()
+
+
+_STALE_STATUS_VALUES = {"stale", "superseded", "outdated", "deprecated", "historical"}
+
+
+def detect_stale_or_superseded_items(items: list[MemoryRecord]) -> set[int]:
+    """Returns ids of records superseded by a newer verified record for the same task.
+
+    A record is superseded when another record for the same non-empty ``task_id`` is
+    verified and newer. Records that Geniffy marks as stale/superseded/outdated or
+    historical are also reported so callers can label them before prompt injection.
+    """
+    stale_ids: set[int] = set()
+    by_task: dict[str, list[MemoryRecord]] = {}
+    for item in items:
+        if str(item.status or "").strip().lower() in _STALE_STATUS_VALUES:
+            stale_ids.add(int(item.id or 0))
+        task_id = str((item.labels or {}).get("task_id") or "").strip()
+        if task_id:
+            by_task.setdefault(task_id, []).append(item)
+    for group in by_task.values():
+        verified = [i for i in group if _record_verification(i) == "verified"]
+        if not verified:
+            continue
+        newest_verified = max(verified, key=lambda i: (_record_recency(i), int(i.id or 0)))
+        newest_key = (_record_recency(newest_verified), int(newest_verified.id or 0))
+        for item in group:
+            if item.id == newest_verified.id:
+                continue
+            item_key = (_record_recency(item), int(item.id or 0))
+            if _record_verification(item) != "verified" or item_key <= newest_key:
+                stale_ids.add(int(item.id or 0))
+    return stale_ids
+
+
 def filter_and_deduplicate_items(
     items: list[MemoryRecord],
     *,
     max_items: int = 12,
 ) -> list[MemoryRecord]:
-    """Deduplicates retrieved items by normalized text while preserving highest priority scopes."""
-    ordered = sorted(items, key=lambda item: _SCOPE_PRIORITY.get(item.scope, 99))
+    """Deduplicates retrieved items and ranks latest verified work first within each scope.
+
+    Repository scope outranks workspace, which outranks user. Within a scope, verified
+    records come first, then the newest record (so a newer verified implementation is
+    preferred over an older PR reference), with record id as a deterministic tie-break.
+    """
+    ordered = sorted(
+        items,
+        key=lambda item: (
+            _SCOPE_PRIORITY.get(item.scope, 99),
+            _VERIFICATION_RANK.get(_record_verification(item), 2),
+            -_record_recency(item),
+            -int(item.id or 0),
+        ),
+    )
     seen: set[str] = set()
     kept: list[MemoryRecord] = []
     for item in ordered:
@@ -126,6 +222,7 @@ def build_bounded_prompt_context(
             body_parts.append("Timeline & State:\n" + clean_timeline[: min(900, budget_left)])
 
         unique_items = filter_and_deduplicate_items(sc.items, max_items=8)
+        superseded_ids = detect_stale_or_superseded_items(unique_items)
         for item in unique_items:
             norm = re.sub(r"\s+", " ", item.text.lower()).strip()
             if norm in seen_lines:
@@ -147,9 +244,24 @@ def build_bounded_prompt_context(
                 tag_parts.append(ver_status.upper())
             agent_provenance = item.labels.get("agent_source") or item.labels.get("source_agent")
             if agent_provenance:
-                tag_parts.append(f"agent={agent_provenance}")
+                tag_parts.append(f"agent={_safe_label(agent_provenance)}")
+            task_ref = _safe_label(item.labels.get("task_id"))
+            if task_ref:
+                tag_parts.append(f"task={task_ref}")
+            recorded = _safe_label(
+                str(
+                    item.labels.get("created_at")
+                    or item.said_at
+                    or item.learned_at
+                    or ""
+                )
+            )
+            if recorded:
+                tag_parts.append(f"recorded={recorded}")
             if item.status == "clash":
                 tag_parts.append("CONFLICTING_NOTE_VERIFY")
+            if int(item.id or 0) in superseded_ids:
+                tag_parts.append("STALE_OR_SUPERSEDED_VERIFY")
 
             body_parts.append(f"- [{' | '.join(tag_parts)}] {item.text[:480]}")
             total_memories += 1
@@ -162,6 +274,7 @@ def build_bounded_prompt_context(
                         "verification": ver_status or item.status,
                         "title": (item.source_title or item.text[:80]).strip(),
                         "agent_source": (item.labels.get("agent_source") or "").strip(),
+                        "task_id": (item.labels.get("task_id") or "").strip(),
                     }
                 )
 

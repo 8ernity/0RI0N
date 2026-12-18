@@ -64,7 +64,7 @@ def resolve_default_provider_and_chain() -> tuple[str, str, list[tuple[str, str]
         primary = configured[0]
 
     fallbacks = [c for c in configured if c[0] != primary[0]]
-    enable_fallback = os.getenv("ENABLE_MODEL_FALLBACK", "true").lower() in ("true", "1", "yes")
+    enable_fallback = os.getenv("ENABLE_MODEL_FALLBACK", "false").strip().lower() in ("true", "1", "yes")
     return primary[0], primary[1], fallbacks if enable_fallback else []
 
 

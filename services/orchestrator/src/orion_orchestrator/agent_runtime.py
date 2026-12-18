@@ -22,6 +22,7 @@ from typing import Any
 from uuid import uuid4
 
 from orion_api.auth.crypto import encrypt_token
+from orion_api.logging import redact_string
 from orion_api.services import live_activity as live
 from orion_api.services.repository_source import RepositorySource, RepositorySourceError
 from orion_api.services.sandbox_service import SandboxService, get_sandbox_service
@@ -32,6 +33,11 @@ from orion_orchestrator.providers.registry import ProviderRegistry, get_provider
 from orion_orchestrator.source_inspection import file_page, search_source, sensitive_path, source_candidates
 
 logger = logging.getLogger("orion.agent_runtime")
+
+
+def _model_fallback_enabled() -> bool:
+    """Reads the explicit fallback consent flag; fallback is off unless enabled."""
+    return os.getenv("ENABLE_MODEL_FALLBACK", "false").strip().lower() in ("true", "1", "yes")
 
 
 def _test_runner(command: str) -> bool:
@@ -393,7 +399,28 @@ class AgentExecutionRuntime:
     def _resolve_provider_and_model(
         self, model_spec: str, explicit_provider: str | None = None
     ) -> tuple[str, str, list[tuple[str, str]]]:
-        """Resolves target provider, model, and automatic fallback candidates."""
+        """Resolves provider/model and returns a bounded, deduplicated fallback chain only with consent."""
+        provider, model, candidates = self._resolve_provider_and_model_candidates(
+            model_spec, explicit_provider
+        )
+        if not _model_fallback_enabled():
+            return provider, model, []
+        seen = {(provider.lower(), model)}
+        bounded: list[tuple[str, str]] = []
+        for candidate_provider, candidate_model in candidates:
+            key = (candidate_provider.lower(), candidate_model)
+            if key in seen:
+                continue
+            seen.add(key)
+            bounded.append((candidate_provider.lower(), candidate_model))
+            if len(bounded) >= 5:
+                break
+        return provider, model, bounded
+
+    def _resolve_provider_and_model_candidates(
+        self, model_spec: str, explicit_provider: str | None = None
+    ) -> tuple[str, str, list[tuple[str, str]]]:
+        """Resolves target provider, model, and candidate fallback models."""
         provider = explicit_provider
         target_model = model_spec or ""
 
@@ -428,20 +455,12 @@ class AgentExecutionRuntime:
                 target_model = DEFAULT_MODELS.get(provider, "gpt-4o")
 
             fallbacks: list[tuple[str, str]] = []
-            if provider == "gemini" and os.getenv("ENABLE_MODEL_FALLBACK", "true").lower() in (
-                "true",
-                "1",
-                "yes",
-            ):
+            if provider == "gemini" and _model_fallback_enabled():
                 if target_model != "gemini-3.1-flash-lite":
                     fallbacks.append(("gemini", "gemini-3.1-flash-lite"))
                 if target_model != "gemini-3.5-flash-lite":
                     fallbacks.append(("gemini", "gemini-3.5-flash-lite"))
-            if self.allow_env_fallback and os.getenv("ENABLE_MODEL_FALLBACK", "true").lower() in (
-                "true",
-                "1",
-                "yes",
-            ):
+            if self.allow_env_fallback and _model_fallback_enabled():
                 if provider != "openrouter" and os.getenv("OPENROUTER_API_KEY"):
                     fallbacks.append(("openrouter", DEFAULT_MODELS["openrouter"]))
                 if (
@@ -1411,10 +1430,12 @@ class AgentExecutionRuntime:
                     max_tokens=4096,
                 )
             except Exception as exc:
-                logger.error("Agent model call failed on turn %d: %s", turn, exc)
+                logger.error("Agent model call failed on turn %d: %s", turn, redact_string(str(exc)))
                 if repository_source:
                     raise RepositorySourceError("MODEL_PROVIDER_FAILED", _provider_failure_detail(exc), 502) from exc
-                return await self._run_offline_turn(sandbox_id, user_prompt, str(exc), execution_mode=mode)
+                return await self._run_offline_turn(
+                    sandbox_id, user_prompt, redact_string(str(exc)), execution_mode=mode
+                )
 
             total_in_tokens += resp.input_tokens
             total_out_tokens += resp.output_tokens
