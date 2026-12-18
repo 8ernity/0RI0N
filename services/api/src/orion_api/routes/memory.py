@@ -14,6 +14,8 @@ from orion_api.db.models import (
     MemorySyncEvent,
     Repository,
     User,
+    Workspace,
+    WorkspaceMember,
 )
 from orion_api.db.session import get_db
 from orion_api.services.memory_store import (
@@ -923,21 +925,45 @@ async def retry_sync_events(
     if body.repo_id:
         stmt = stmt.where(MemorySyncEvent.repo_id == body.repo_id)
 
+    # Retrying/approving shared workspace or repository memory requires admin/owner role.
+    # Plain members may only retry their own personal memory events.
+    admin_ws = set(
+        (
+            await db.scalars(
+                select(WorkspaceMember.workspace_id)
+                .join(Workspace, Workspace.id == WorkspaceMember.workspace_id)
+                .where(
+                    WorkspaceMember.user_id == current_user.id,
+                    WorkspaceMember.role.in_(("owner", "admin")),
+                    Workspace.disabled_at.is_(None),
+                )
+            )
+        ).all()
+    )
     auth_filters: list[Any] = [
         (MemorySyncEvent.scope == MemoryScope.USER.value) & (MemorySyncEvent.owner_id == current_user.id)
     ]
-    if ws_ids:
-        auth_filters.append(MemorySyncEvent.workspace_id.in_(ws_ids))
+    if admin_ws:
+        auth_filters.append(
+            (MemorySyncEvent.scope == MemoryScope.WORKSPACE.value)
+            & (MemorySyncEvent.owner_id.in_(admin_ws))
+        )
+        auth_filters.append(
+            (MemorySyncEvent.scope == MemoryScope.REPOSITORY.value)
+            & (MemorySyncEvent.workspace_id.in_(admin_ws))
+        )
     stmt = stmt.where(or_(*auth_filters))
 
     candidates = (await db.scalars(stmt.limit(50))).all()
     now = datetime.utcnow()
     requeued = 0
+    requeued_ids: list[str] = []
     for ev in candidates:
         ev.status = "PENDING"
         ev.next_retry_at = now
         ev.attempt_count = 0 if ev.attempt_count >= 5 else ev.attempt_count
         requeued += 1
+        requeued_ids.append(ev.id)
 
     await record_memory_audit(
         db,
@@ -957,6 +983,7 @@ async def retry_sync_events(
         dispatch_summary = await process_pending_memory_sync_events(
             db,
             limit=min(25, requeued),
+            event_ids=requeued_ids[:25],
             wait_for_indexing=body.wait_for_indexing,
         )
         await db.commit()

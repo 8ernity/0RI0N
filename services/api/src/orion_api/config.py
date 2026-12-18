@@ -159,7 +159,7 @@ class Settings(BaseSettings):
         default="secret://local/orion-model-api-key",
         alias="MODEL_API_KEY_SECRET_REF",
     )
-    enable_model_fallback: bool = Field(default=True, alias="ENABLE_MODEL_FALLBACK")
+    enable_model_fallback: bool = Field(default=False, alias="ENABLE_MODEL_FALLBACK")
 
     # Sandbox
     enable_sandbox_execution: bool = Field(default=False, alias="ENABLE_SANDBOX_EXECUTION")
@@ -233,6 +233,15 @@ class Settings(BaseSettings):
     def geniffy_is_configured(self) -> bool:
         """True only when Geniffy memory is enabled and backed by an API key."""
         return bool(self.geniffy_enabled and (self.geniffy_api_key or "").strip())
+
+    @field_validator("enable_auto_merge")
+    @classmethod
+    def _forbid_auto_merge(cls, value: bool) -> bool:
+        if value:
+            raise ValueError(
+                "ENABLE_AUTO_MERGE is forbidden in ORION V1; no automatic merge capability exists."
+            )
+        return value
 
     @field_validator("repair_verification")
     @classmethod

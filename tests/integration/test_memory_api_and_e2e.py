@@ -14,7 +14,7 @@ from __future__ import annotations
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncGenerator
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -1897,3 +1897,224 @@ async def test_project_identity_status_exchange_marker_session_save_and_canonica
     )
     assert denied_session.status_code == 403
 
+
+
+@pytest.mark.asyncio
+async def test_stale_processing_event_is_recovered_but_fresh_processing_is_not_stolen(
+    memory_env: dict[str, Any],
+) -> None:
+    db: AsyncSession = memory_env["db"]
+    repo_a: Repository = memory_env["repo_a"]
+    user_a: str = memory_env["user_a"]
+    ws_a: str = memory_env["ws_a"]
+    svc: MemoryService = memory_env["svc"]
+    store: FakeSpaceStore = memory_env["store"]
+
+    stale = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=repo_a.id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref="run:stale-processing",
+        title="Recovered stale processing event",
+        summary="Fixed timeout and verified tests pass.",
+        user_id=user_a,
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        repository=repo_a.full_name,
+        evidence={"tests_passed": True},
+        memory_service=svc,
+    )
+    assert stale is not None
+    stale.status = "PROCESSING"
+    stale.attempt_count = 1
+    stale.last_attempted_at = datetime.utcnow() - timedelta(minutes=30)
+    await db.commit()
+
+    res = await process_pending_memory_sync_events(
+        db, memory_service=svc, stale_processing_seconds=60
+    )
+    await db.commit()
+    assert res["synced"] == 1
+    await db.refresh(stale)
+    assert stale.status == "SYNCED"
+
+    fresh = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=repo_a.id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref="run:fresh-processing",
+        title="Active concurrent worker lease",
+        summary="Another worker is currently syncing this event.",
+        user_id=user_a,
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        repository=repo_a.full_name,
+        evidence={"tests_passed": True},
+        memory_service=svc,
+    )
+    assert fresh is not None
+    fresh.status = "PROCESSING"
+    fresh.attempt_count = 1
+    fresh.last_attempted_at = datetime.utcnow()
+    await db.commit()
+
+    calls_before = len(store.add_calls)
+    res2 = await process_pending_memory_sync_events(
+        db, memory_service=svc, stale_processing_seconds=60
+    )
+    await db.commit()
+    assert res2["synced"] == 0
+    await db.refresh(fresh)
+    assert fresh.status == "PROCESSING"
+    assert len(store.add_calls) == calls_before
+
+
+@pytest.mark.asyncio
+async def test_explicit_event_dispatch_skips_already_synced_event(
+    memory_env: dict[str, Any],
+) -> None:
+    db: AsyncSession = memory_env["db"]
+    repo_a: Repository = memory_env["repo_a"]
+    user_a: str = memory_env["user_a"]
+    ws_a: str = memory_env["ws_a"]
+    svc: MemoryService = memory_env["svc"]
+    store: FakeSpaceStore = memory_env["store"]
+
+    ev = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=repo_a.id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref="run:explicit-skip",
+        title="Verified dependency bump",
+        summary="Upgraded package and verification tests pass.",
+        user_id=user_a,
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        repository=repo_a.full_name,
+        evidence={"tests_passed": True},
+        memory_service=svc,
+    )
+    assert ev is not None
+    await db.commit()
+
+    first = await process_pending_memory_sync_events(db, memory_service=svc)
+    await db.commit()
+    assert first["synced"] == 1
+    calls_after_sync = len(store.add_calls)
+
+    again = await process_pending_memory_sync_events(db, event_id=ev.id, memory_service=svc)
+    await db.commit()
+    assert again["processed"] == 0
+    assert again["skipped"] == 1
+    assert len(store.add_calls) == calls_after_sync
+    await db.refresh(ev)
+    assert ev.status == "SYNCED"
+
+
+@pytest.mark.asyncio
+async def test_event_ids_filter_processes_only_requested_events(
+    memory_env: dict[str, Any],
+) -> None:
+    db: AsyncSession = memory_env["db"]
+    repo_a: Repository = memory_env["repo_a"]
+    user_a: str = memory_env["user_a"]
+    ws_a: str = memory_env["ws_a"]
+    svc: MemoryService = memory_env["svc"]
+
+    first_ev = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=repo_a.id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref="run:filtered-1",
+        title="Filtered event one",
+        summary="Verified fix one passes checks.",
+        user_id=user_a,
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        repository=repo_a.full_name,
+        evidence={"tests_passed": True},
+        memory_service=svc,
+    )
+    second_ev = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=repo_a.id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref="run:filtered-2",
+        title="Filtered event two",
+        summary="Verified fix two passes checks.",
+        user_id=user_a,
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        repository=repo_a.full_name,
+        evidence={"tests_passed": True},
+        memory_service=svc,
+    )
+    assert first_ev is not None and second_ev is not None
+    await db.commit()
+
+    summary = await process_pending_memory_sync_events(
+        db, event_ids=[second_ev.id], memory_service=svc
+    )
+    await db.commit()
+    assert summary["synced"] == 1
+    await db.refresh(first_ev)
+    await db.refresh(second_ev)
+    assert second_ev.status == "SYNCED"
+    assert first_ev.status == "PENDING"
+
+
+@pytest.mark.asyncio
+async def test_non_admin_member_cannot_retry_or_approve_shared_memory_events(
+    memory_env: dict[str, Any],
+) -> None:
+    db: AsyncSession = memory_env["db"]
+    repo_a: Repository = memory_env["repo_a"]
+    user_a: str = memory_env["user_a"]
+    user_b: str = memory_env["user_b"]
+    ws_a: str = memory_env["ws_a"]
+    svc: MemoryService = memory_env["svc"]
+    client_a: AsyncClient = memory_env["client_a"]
+    client_b: AsyncClient = memory_env["client_b"]
+
+    ev = await enqueue_memory_sync_event(
+        db,
+        scope=MemoryScope.REPOSITORY,
+        owner_id=repo_a.id,
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        source_ref="run:approval-gate",
+        title="Manual approval pending event",
+        summary="Verified fix awaiting human approval before remote sync.",
+        user_id=user_a,
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        repository=repo_a.full_name,
+        evidence={"tests_passed": True},
+        memory_service=svc,
+    )
+    assert ev is not None
+    ev.status = "AWAITING_APPROVAL"
+    db.add(WorkspaceMember(workspace_id=ws_a, user_id=user_b, role="member"))
+    await db.commit()
+
+    denied = await client_b.post(
+        "/api/v1/memory/sync/retry",
+        json={"repo_id": repo_a.id, "event_ids": [ev.id], "dispatch_now": False},
+    )
+    assert denied.status_code == 200, denied.text
+    assert denied.json()["requeued"] == 0
+    await db.refresh(ev)
+    assert ev.status == "AWAITING_APPROVAL"
+
+    approved = await client_a.post(
+        "/api/v1/memory/sync/retry",
+        json={"repo_id": repo_a.id, "event_ids": [ev.id], "dispatch_now": False},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["requeued"] == 1
+    await db.refresh(ev)
+    assert ev.status == "PENDING"

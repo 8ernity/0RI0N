@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Protocol, cast
 
 import httpx
@@ -46,15 +47,30 @@ def generate_github_app_jwt(app_id: str | int, private_key_pem: str | bytes) -> 
     return f"{header_b64}.{payload_b64}.{sig_b64}"
 
 
-async def get_installation_access_token(
+def _expiry_to_monotonic(expires_at: Any, *, fallback_seconds: float = 3300.0) -> float:
+    """Converts GitHub's ISO ``expires_at`` value into a local monotonic deadline."""
+    if isinstance(expires_at, str) and expires_at.strip():
+        try:
+            parsed = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            delta = parsed.timestamp() - time.time()
+            if delta > 0:
+                return time.monotonic() + delta
+        except ValueError:
+            pass
+    return time.monotonic() + fallback_seconds
+
+
+async def request_installation_access_token(
     app_id: str | int,
     private_key_pem: str | bytes,
     installation_id: int,
     base_url: str = "https://api.github.com",
     repository_ids: list[int] | None = None,
     permissions: dict[str, str] | None = None,
-) -> str:
-    """Requests a GitHub App installation access token using RS256 signed JWT."""
+) -> dict[str, Any]:
+    """Requests a GitHub App installation token and returns its expiry metadata."""
     jwt_token = generate_github_app_jwt(app_id, private_key_pem)
     url = f"{base_url.rstrip('/')}/app/installations/{installation_id}/access_tokens"
     headers = {
@@ -71,7 +87,27 @@ async def get_installation_access_token(
         res = await client.post(url, headers=headers, json=scope)
         res.raise_for_status()
         data = res.json()
-        return str(data["token"])
+        return {"token": str(data["token"]), "expires_at": data.get("expires_at")}
+
+
+async def get_installation_access_token(
+    app_id: str | int,
+    private_key_pem: str | bytes,
+    installation_id: int,
+    base_url: str = "https://api.github.com",
+    repository_ids: list[int] | None = None,
+    permissions: dict[str, str] | None = None,
+) -> str:
+    """Requests a GitHub App installation access token using RS256 signed JWT."""
+    data = await request_installation_access_token(
+        app_id=app_id,
+        private_key_pem=private_key_pem,
+        installation_id=installation_id,
+        base_url=base_url,
+        repository_ids=repository_ids,
+        permissions=permissions,
+    )
+    return str(data["token"])
 
 
 class GitHubBroker(Protocol):
@@ -173,6 +209,7 @@ class RealGitHubBroker:
         self.base_url = base_url.rstrip("/")
         self.posted_fingerprints: set[str] = set()
         self._token_installation_id: int | None = None
+        self._token_expires_at: float | None = None
 
     async def authenticate_as_installation(self, installation_id: int) -> str:
         """Exchanges App private key for an installation-scoped access token."""
@@ -183,35 +220,45 @@ class RealGitHubBroker:
             scope["repository_ids"] = self.repository_ids
         if self.permissions is not None:
             scope["permissions"] = self.permissions
-        token = await get_installation_access_token(
+        data = await request_installation_access_token(
             app_id=self.app_id,
             private_key_pem=self.private_key_pem,
             installation_id=installation_id,
             base_url=self.base_url,
             **scope,
         )
+        token = str(data["token"])
         self.auth_token = token
         self._token_installation_id = int(installation_id)
+        self._token_expires_at = _expiry_to_monotonic(data.get("expires_at"))
         return token
+
+    def _installation_token_is_fresh(self, installation_id: int) -> bool:
+        """True only when the cached token belongs to this installation and is not near expiry."""
+        if not self.auth_token or self._token_installation_id != int(installation_id):
+            return False
+        if self._token_expires_at is None:
+            return False
+        # Refresh 120s before GitHub's expiry to avoid mid-request 401 failures.
+        return time.monotonic() < self._token_expires_at - 120
 
     async def _ensure_token(self) -> None:
         """Lazily obtains an installation token; never silently uses a long-lived PAT in production."""
         settings = get_settings()
-        if self.auth_token and settings.app_env == "production" and not self.installation_id:
+        installation_id = self.installation_id
+        if installation_id is None:
+            inst_id_env = os.getenv("GITHUB_INSTALLATION_ID")
+            if inst_id_env and str(inst_id_env).isdigit():
+                installation_id = int(inst_id_env)
+        if self.auth_token and settings.app_env == "production" and installation_id is None:
             raise PermissionError(
                 "INSTALLATION_TOKEN_REQUIRED: Production GitHub writes require a "
                 "short-lived installation token, not a long-lived PAT."
             )
-        if not self.auth_token or self.installation_id:
-            installation_id = self.installation_id
-            if installation_id is None:
-                inst_id_env = os.getenv("GITHUB_INSTALLATION_ID")
-                if inst_id_env and str(inst_id_env).isdigit():
-                    installation_id = int(inst_id_env)
-            if installation_id is not None and self.app_id and self.private_key_pem:
-                if self.auth_token and self._token_installation_id == int(installation_id):
-                    return
-                await self.authenticate_as_installation(int(installation_id))
+        if installation_id is not None and self.app_id and self.private_key_pem:
+            if self._installation_token_is_fresh(int(installation_id)):
+                return
+            await self.authenticate_as_installation(int(installation_id))
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -245,9 +292,16 @@ class RealGitHubBroker:
                 logger.info("Successfully created remote task branch %s on %s", branch_name, repo_full_name)
                 return branch_name
             if res.status_code == 422:
-                # Reference already exists
-                logger.info("Task branch %s already exists on %s", branch_name, repo_full_name)
-                return branch_name
+                # A 422 can mean the ref already exists OR the base SHA/ref is invalid.
+                # Confirm the branch really exists before reporting success.
+                verify = await client.get(
+                    f"{self.base_url}/repos/{repo_full_name}/git/ref/heads/{branch_name}",
+                    headers=self._headers(),
+                )
+                if verify.status_code == 200:
+                    logger.info("Task branch %s already exists on %s", branch_name, repo_full_name)
+                    return branch_name
+                res.raise_for_status()
             res.raise_for_status()
         return branch_name
 
@@ -365,20 +419,26 @@ class RealGitHubBroker:
         head_query = f"{owner}:{head_branch}" if owner else head_branch
 
         async with httpx.AsyncClient(timeout=30.0) as client:
-            res = await client.get(url, params={"head": head_query, "state": "all"}, headers=self._headers())
-            if res.status_code == 200:
-                prs = res.json()
-                if prs and isinstance(prs, list):
-                    match = prs[0]
-                    return {
-                        "number": match.get("number"),
-                        "title": match.get("title"),
-                        "body": match.get("body"),
-                        "head": match.get("head", {}).get("ref"),
-                        "base": match.get("base", {}).get("ref"),
-                        "draft": match.get("draft", False),
-                        "html_url": match.get("html_url"),
-                    }
+            # Only open PRs reconcile a retried delivery. A closed or merged PR for a
+            # previously used branch must not be reported as the current delivery.
+            res = await client.get(
+                url,
+                params={"head": head_query, "state": "open", "sort": "created", "direction": "desc"},
+                headers=self._headers(),
+            )
+            res.raise_for_status()
+            prs = res.json()
+            if prs and isinstance(prs, list):
+                match = prs[0]
+                return {
+                    "number": match.get("number"),
+                    "title": match.get("title"),
+                    "body": match.get("body"),
+                    "head": match.get("head", {}).get("ref"),
+                    "base": match.get("base", {}).get("ref"),
+                    "draft": match.get("draft", False),
+                    "html_url": match.get("html_url"),
+                }
         return None
 
     async def create_draft_pr(
@@ -416,15 +476,32 @@ class RealGitHubBroker:
         async with httpx.AsyncClient(timeout=30.0) as client:
             res = await client.post(url, json=payload, headers=self._headers())
             res.raise_for_status()
-            data = res.json()
+            created = res.json()
+            pr_number = created.get("number")
+            if not isinstance(pr_number, int):
+                raise RuntimeError("GitHub did not return a pull request number.")
+
+            # Verify the PR actually exists on GitHub before reporting it as created.
+            verify_url = f"{self.base_url}/repos/{repo_full_name}/pulls/{pr_number}"
+            verify = await client.get(verify_url, headers=self._headers())
+            verify.raise_for_status()
+            data = verify.json()
+            if not isinstance(data, dict) or data.get("number") != pr_number:
+                raise RuntimeError(f"GitHub PR verification failed for #{pr_number}.")
+            head_ref = (data.get("head") or {}).get("ref")
+            if head_ref and head_ref != head_branch:
+                raise RuntimeError(
+                    f"GitHub PR #{pr_number} head branch mismatch: expected {head_branch}, got {head_ref}."
+                )
             return {
                 "number": data.get("number"),
                 "title": data.get("title"),
                 "body": data.get("body"),
-                "head": data.get("head", {}).get("ref"),
+                "head": head_ref,
                 "base": data.get("base", {}).get("ref"),
                 "draft": data.get("draft") is True,
                 "html_url": data.get("html_url"),
+                "verified": True,
             }
 
     async def post_pr_review(
