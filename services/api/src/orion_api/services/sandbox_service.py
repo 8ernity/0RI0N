@@ -302,3 +302,23 @@ def get_sandbox_service() -> SandboxService:
     if _service_instance is None:
         _service_instance = SandboxService()
     return _service_instance
+
+
+def get_optional_sandbox_service() -> SandboxService | None:
+    """Returns a usable sandbox service, or None when sandboxing is disabled.
+
+    Hosted deployments may run with ``ENABLE_SANDBOX_EXECUTION=false`` and no
+    Docker-in-Docker. Repository chat still works in read-only mode through the
+    authorized GitHub source tools, so callers must not fail closed merely
+    because no local sandbox can be materialized.
+    """
+    global _service_instance
+    if _service_instance is not None:
+        return _service_instance
+    if not get_settings().enable_sandbox_execution:
+        return None
+    try:
+        return get_sandbox_service()
+    except RuntimeError as exc:
+        logger.warning("Session sandbox unavailable: %s", exc)
+        return None

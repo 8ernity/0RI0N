@@ -25,7 +25,10 @@ from orion_api.auth.crypto import encrypt_token
 from orion_api.logging import redact_string
 from orion_api.services import live_activity as live
 from orion_api.services.repository_source import RepositorySource, RepositorySourceError
-from orion_api.services.sandbox_service import SandboxService, get_sandbox_service
+from orion_api.services.sandbox_service import (
+    SandboxService,
+    get_optional_sandbox_service,
+)
 
 from orion_orchestrator.providers.base import ToolDefinition
 from orion_orchestrator.providers.catalog import get_model_spec, model_supports_requirements
@@ -293,6 +296,11 @@ _DEPENDENCY_INTENT_RE = re.compile(
     re.I,
 )
 _READ_ONLY_TOOL_NAMES = {"github_file_tree", "github_read_file", "list_directory", "read_file", "search_code", "security_scan"}
+_REPOSITORY_SOURCE_TOOL_NAMES = {"github_file_tree", "github_read_file"}
+_SANDBOX_UNAVAILABLE_NOTICE = (
+    "Sandbox tools are unavailable in this deployment because ephemeral sandbox execution is disabled. "
+    "Use github_file_tree or github_read_file to inspect the pinned repository."
+)
 
 SYSTEM_PROMPT = """You are ORION, a warm, empathetic, and world-class Autonomous AI Software Engineer.
 You work alongside the developer as a supportive senior teammate, with direct real-time access to their workspace inside an isolated execution sandbox.
@@ -391,10 +399,22 @@ class AgentExecutionRuntime:
         max_turns: int = 10,
         allow_env_fallback: bool = True,
     ) -> None:
-        self.sandbox_service = sandbox_service or get_sandbox_service()
+        self.sandbox_service = (
+            sandbox_service if sandbox_service is not None else get_optional_sandbox_service()
+        )
         self.registry = registry or get_provider_registry()
         self.max_turns = max_turns
         self.allow_env_fallback = allow_env_fallback
+
+    @property
+    def _sandbox(self) -> SandboxService:
+        if self.sandbox_service is None:
+            raise RepositorySourceError(
+                "SANDBOX_UNAVAILABLE",
+                "Ephemeral sandbox execution is disabled in this deployment.",
+                503,
+            )
+        return self.sandbox_service
 
     def _resolve_provider_and_model(
         self, model_spec: str, explicit_provider: str | None = None
@@ -609,7 +629,7 @@ class AgentExecutionRuntime:
         expected_blobs = {entry["path"]: entry["sha"] for entry in pinned_tree["files"]}
         findings = await asyncio.to_thread(
             SecurityScanningEngine().scan_directory,
-            self.sandbox_service.get_sandbox_root(sandbox_id),
+            self._sandbox.get_sandbox_root(sandbox_id),
             repository_source.repo.id,
             coverage=coverage,
             expected_blobs=expected_blobs,
@@ -649,7 +669,7 @@ class AgentExecutionRuntime:
         body: str,
         branch_name: str | None = None,
     ) -> dict[str, Any]:
-        changes = await self.sandbox_service.collect_git_changes(sandbox_id)
+        changes = await self._sandbox.collect_git_changes(sandbox_id)
         if not changes["changed_files"] and not changes["deleted_files"]:
             return {"empty": True}
 
@@ -735,10 +755,16 @@ class AgentExecutionRuntime:
         return "\n".join(lines)
 
     async def _prepare_sandbox(self, session_id: str, repository_source: RepositorySource) -> str:
+        if self.sandbox_service is None:
+            raise RepositorySourceError(
+                "SANDBOX_UNAVAILABLE",
+                "Ephemeral sandbox execution is disabled in this deployment, so no sandbox can be prepared.",
+                503,
+            )
         previous = live.get_phase()
         live.set_phase("Preparing the workspace")
         try:
-            return await self.sandbox_service.ensure_repository_sandbox(session_id, repository_source)
+            return await self._sandbox.ensure_repository_sandbox(session_id, repository_source)
         finally:
             live.set_phase(previous or "Thinking")
 
@@ -769,6 +795,14 @@ class AgentExecutionRuntime:
         """Dispatches tool execution safely to SandboxService with policy and mode enforcement."""
         start = time.perf_counter()
         meta: dict[str, Any] = {"tool": tool_name, "arguments": args}
+
+        # 0. No-sandbox deployments (ENABLE_SANDBOX_EXECUTION=false) still allow
+        # authorized GitHub source reads, but cannot run local sandbox tools.
+        if self.sandbox_service is None and tool_name not in _REPOSITORY_SOURCE_TOOL_NAMES:
+            meta["status"] = "blocked"
+            meta["error"] = "SANDBOX_EXECUTION_DISABLED"
+            meta["duration_ms"] = 0
+            return _SANDBOX_UNAVAILABLE_NOTICE, meta
 
         # 1. Server-side Execution Mode Gates
         if execution_mode in ("plan_only", "read_only") and tool_name in (
@@ -857,7 +891,7 @@ class AgentExecutionRuntime:
 
             elif tool_name == "read_file":
                 path = args.get("path", "")
-                res = await self.sandbox_service.read_file(sandbox_id, path)
+                res = await self._sandbox.read_file(sandbox_id, path)
                 meta["size"] = res.get("size", 0)
                 meta["status"] = "ok"
                 if repository_source:
@@ -870,12 +904,12 @@ class AgentExecutionRuntime:
             elif tool_name == "write_file":
                 path = args.get("path", "")
                 content = args.get("content", "")
-                res = await self.sandbox_service.write_file(sandbox_id, path, content)
+                res = await self._sandbox.write_file(sandbox_id, path, content)
                 meta["status"] = "ok"
                 output = f"Successfully wrote {len(content)} bytes to {path}"
 
             elif tool_name == "list_directory":
-                root = self.sandbox_service.get_sandbox_root(sandbox_id)
+                root = self._sandbox.get_sandbox_root(sandbox_id)
                 target_rel = args.get("path", ".")
                 clean_rel = str(target_rel).replace("\\", "/").lstrip("/")
                 target_dir = (root / clean_rel).resolve()
@@ -900,7 +934,7 @@ class AgentExecutionRuntime:
                     meta["count"] = len(items)
 
             elif tool_name == "search_code":
-                root = self.sandbox_service.get_sandbox_root(sandbox_id)
+                root = self._sandbox.get_sandbox_root(sandbox_id)
                 search = await asyncio.to_thread(search_source, root, args)
                 output = json.dumps({**search, "files_searched": len(search["files_searched"]), "scope": "bounded search; zero matches do not establish absence of vulnerabilities"})
                 meta["status"] = "ok"
@@ -910,7 +944,7 @@ class AgentExecutionRuntime:
             elif tool_name == "terminal_exec":
                 command = args.get("command", "")
                 timeout = args.get("timeout_s", 60)
-                exec_res = await self.sandbox_service.exec_command(sandbox_id, command, timeout_s=timeout)
+                exec_res = await self._sandbox.exec_command(sandbox_id, command, timeout_s=timeout)
                 exit_code = exec_res.get("exit_code")
                 stdout = exec_res.get("stdout", "")
                 stderr = exec_res.get("stderr", "")
@@ -922,7 +956,7 @@ class AgentExecutionRuntime:
                     meta["verification"] = {"check_name": command, "passed": exit_code == 0, "exit_code": exit_code}
 
             elif tool_name == "git_diff":
-                diff_text = await self.sandbox_service.get_diff(sandbox_id)
+                diff_text = await self._sandbox.get_diff(sandbox_id)
                 output = diff_text or "(No uncommitted changes in sandbox)"
                 meta["status"] = "ok"
                 meta["diff_bytes"] = len(diff_text)
@@ -930,7 +964,7 @@ class AgentExecutionRuntime:
             elif tool_name == "run_verification":
                 check = args.get("check_name", "pytest")
                 cmd = "pytest -v" if check == "pytest" else check
-                exec_res = await self.sandbox_service.exec_command(sandbox_id, cmd, timeout_s=60)
+                exec_res = await self._sandbox.exec_command(sandbox_id, cmd, timeout_s=60)
                 passed = exec_res.get("exit_code") == 0
                 stdout = exec_res.get("stdout", "")
                 stderr = exec_res.get("stderr", "")
@@ -977,7 +1011,7 @@ class AgentExecutionRuntime:
                     )
                 else:
                     rel_dir = str(args.get("directory", ".") or ".").replace("\\", "/").strip("/") or "."
-                    root = self.sandbox_service.get_sandbox_root(sandbox_id).resolve()
+                    root = self._sandbox.get_sandbox_root(sandbox_id).resolve()
                     target_dir = (root / rel_dir).resolve()
                     try:
                         target_dir.relative_to(root)
@@ -992,7 +1026,7 @@ class AgentExecutionRuntime:
                         flags = "--package-lock-only --force" if args.get("allow_breaking") else "--package-lock-only"
                         cmd = f"npm audit fix {flags}"
                         try:
-                            exec_res = await self.sandbox_service.adapter.exec(
+                            exec_res = await self._sandbox.adapter.exec(
                                 sandbox_id, shlex.split(cmd), cwd=rel_dir, timeout_s=50
                             )
                         except PermissionError as exc:
@@ -1029,12 +1063,12 @@ class AgentExecutionRuntime:
                                         "directory": rel_dir,
                                         "status": "timed_out",
                                         "timed_out": True,
-                                        "changed_paths": sorted(self.sandbox_service.get_git_status_map(sandbox_id)),
+                                        "changed_paths": sorted(self._sandbox.get_git_status_map(sandbox_id)),
                                         "next_step": f"npm audit fix timed out waiting on registry lockfile resolution. Inspect {pkg_rel} with read_file (including 'overrides' and dependency versions) and update vulnerable constraints with write_file, then call prepare_draft_pr.",
                                     }
                                 )
                             else:
-                                changed_paths = sorted(self.sandbox_service.get_git_status_map(sandbox_id))
+                                changed_paths = sorted(self._sandbox.get_git_status_map(sandbox_id))
                                 meta["exit_code"] = exit_code
                                 meta["status"] = "ok" if exit_code == 0 else "failed"
                                 payload: dict[str, Any] = {
@@ -1167,10 +1201,12 @@ class AgentExecutionRuntime:
         if repository_source:
             await repository_source.tree()
             repo_context = repository_source.context()
-            if mode == "autonomous" or fix_intent or _SECURITY_INTENT_RE.search(user_prompt):
+            if self.sandbox_service is not None and (
+                mode == "autonomous" or fix_intent or _SECURITY_INTENT_RE.search(user_prompt)
+            ):
                 sandbox_id = await self._prepare_sandbox(session_id, repository_source)
-        else:
-            sandbox_id = await self.sandbox_service.ensure_session_sandbox(session_id, repo_ref)
+        elif self.sandbox_service is not None:
+            sandbox_id = await self._sandbox.ensure_session_sandbox(session_id, repo_ref)
 
         # Check if external inference is available
         if not self._has_active_provider_keys():
@@ -1211,8 +1247,15 @@ class AgentExecutionRuntime:
             fallback_chain = [item for item in fallback_chain if item != alternative]
 
         # Build message history (untrusted inputs never accepted as system or developer roles)
+        system_prompt = build_system_prompt(repo_context)
+        if self.sandbox_service is None:
+            system_prompt += (
+                "\n\nDEPLOYMENT LIMITS: Ephemeral sandbox execution is disabled in this deployment. "
+                "You can inspect the pinned repository only through `github_file_tree` and `github_read_file`. "
+                "Do not claim to run tests, scans, terminal commands, file edits, or prepare a Draft PR."
+            )
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(repo_context)}
+            {"role": "system", "content": system_prompt}
         ]
         if history:
             for item in history[-6:]:
@@ -1299,7 +1342,7 @@ class AgentExecutionRuntime:
                     }
                 )
             else:
-                if security_request or (fix_intent and can_mutate_in_chat):
+                if self.sandbox_service is not None and (security_request or (fix_intent and can_mutate_in_chat)):
                     sandbox_id = await self._prepare_sandbox(session_id, repository_source)
                     run_fast_npm_audit = bool(package_lock_dirs) and (
                         dependency_intent or (fix_intent and can_mutate_in_chat and allow_lockfile_fixes)
@@ -1393,15 +1436,26 @@ class AgentExecutionRuntime:
                     )
                 else:
                     overview_paths = ", ".join(candidates[:40])
+                    if self.sandbox_service is None:
+                        tool_guidance = (
+                            "Sandbox execution is disabled in this hosted deployment; only `github_file_tree` and "
+                            "`github_read_file` are available, so investigate further files with those tools and never "
+                            "claim to have run `security_scan`, `search_code`, tests, or edits. "
+                        )
+                    else:
+                        tool_guidance = (
+                            "If you are asking about overall repository health, whether anything is wrong, "
+                            "remaining issues, architecture, or files beyond the starter file, call `security_scan`, `search_code`, `github_file_tree`, "
+                            "or `github_read_file` to investigate before concluding instead of only summarizing the starter file. "
+                        )
                     messages.append(
                         {
                             "role": "user",
                             "content": (
                                 f"Repository overview ({len(tree['files'])} files; top paths: {overview_paths}). "
                                 "A starter file was preloaded above so you already have verified repository access. "
-                                "Answer the user's actual question directly: if they are asking about overall repository health, whether anything is wrong, "
-                                "remaining issues, architecture, or files beyond the starter file, call `security_scan`, `search_code`, `github_file_tree`, "
-                                "or `github_read_file` to investigate before concluding instead of only summarizing the starter file. "
+                                f"{tool_guidance}"
+                                "Answer the user's actual question directly. "
                                 "Cite exact paths and line ranges for observed code; tests are not run unless a verification tool says so."
                             ),
                         }
@@ -1413,11 +1467,13 @@ class AgentExecutionRuntime:
         nudged_empty = False
         while turn < self.max_turns:
             turn += 1
-            active_tools = (
-                [tool for tool in AGENT_TOOLS if tool.name in _READ_ONLY_TOOL_NAMES]
-                if read_only_scan_turn
-                else AGENT_TOOLS
-            )
+            if self.sandbox_service is None:
+                allowed_tools = _REPOSITORY_SOURCE_TOOL_NAMES if repository_source else set()
+                active_tools = [tool for tool in AGENT_TOOLS if tool.name in allowed_tools] or None
+            elif read_only_scan_turn:
+                active_tools = [tool for tool in AGENT_TOOLS if tool.name in _READ_ONLY_TOOL_NAMES]
+            else:
+                active_tools = AGENT_TOOLS
             live.set_phase("Thinking")
             try:
                 resp = await self.registry.complete_with_fallback(
@@ -1491,21 +1547,32 @@ class AgentExecutionRuntime:
                 }
             )
 
-            # Execute each tool in the sandbox
+            # Execute each tool in the sandbox (or via authorized GitHub reads when no sandbox exists)
             for tc in resp.tool_calls:
-                if repository_source and tc.name not in ("github_file_tree", "github_read_file"):
-                    sandbox_id = await self._prepare_sandbox(session_id, repository_source)
-                tool_output, tool_meta = await self._tracked_tool(
-                    sandbox_id,
-                    tc.name,
-                    tc.arguments,
-                    execution_mode="read_only" if read_only_scan_turn else mode,
-                    policy=policy,
-                    repository_source=repository_source,
-                    allow_workflow_edits=allow_workflow_edits,
-                    allow_lockfile_fixes=allow_lockfile_fixes,
-                    allow_draft_prs=can_mutate_in_chat and allow_draft_prs,
-                )
+                tool_meta: dict[str, Any]
+                if self.sandbox_service is None and tc.name not in _REPOSITORY_SOURCE_TOOL_NAMES:
+                    tool_output = _SANDBOX_UNAVAILABLE_NOTICE
+                    tool_meta = {
+                        "tool": tc.name,
+                        "arguments": tc.arguments,
+                        "status": "blocked",
+                        "error": "SANDBOX_EXECUTION_DISABLED",
+                        "duration_ms": 0,
+                    }
+                else:
+                    if repository_source and tc.name not in _REPOSITORY_SOURCE_TOOL_NAMES:
+                        sandbox_id = await self._prepare_sandbox(session_id, repository_source)
+                    tool_output, tool_meta = await self._tracked_tool(
+                        sandbox_id,
+                        tc.name,
+                        tc.arguments,
+                        execution_mode="read_only" if read_only_scan_turn else mode,
+                        policy=policy,
+                        repository_source=repository_source,
+                        allow_workflow_edits=allow_workflow_edits,
+                        allow_lockfile_fixes=allow_lockfile_fixes,
+                        allow_draft_prs=can_mutate_in_chat and allow_draft_prs,
+                    )
                 recorded_tool_calls.append(tool_meta)
                 if "verification" in tool_meta:
                     last_verification = tool_meta["verification"]
@@ -1532,7 +1599,14 @@ class AgentExecutionRuntime:
                 c.get("tool") in ("write_file", "fix_lockfile_vulnerabilities") and c.get("status") == "ok"
                 for c in recorded_tool_calls
             )
-            if self.max_turns >= 5 and turn == self.max_turns - 2 and fix_intent and can_mutate_in_chat and not mutating_calls_ok:
+            if (
+                self.sandbox_service is not None
+                and self.max_turns >= 5
+                and turn == self.max_turns - 2
+                and fix_intent
+                and can_mutate_in_chat
+                and not mutating_calls_ok
+            ):
                 messages.append(
                     {
                         "role": "user",
@@ -1540,12 +1614,12 @@ class AgentExecutionRuntime:
                     }
                 )
             elif self.max_turns >= 4 and turn == self.max_turns - 1:
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "You have one final step left—call prepare_draft_pr if you modified files in the sandbox, or return an honest summary of what you observed without claiming any edits or Draft PR were created.",
-                    }
+                final_step = (
+                    "You have one final step left—call prepare_draft_pr if you modified files in the sandbox, or return an honest summary of what you observed without claiming any edits or Draft PR were created."
+                    if self.sandbox_service is not None
+                    else "You have one final step left—return an honest summary of what you observed with the GitHub source tools without claiming any edits, scans, or Draft PR were created."
                 )
+                messages.append({"role": "user", "content": final_step})
 
         if (
             repository_source
@@ -1680,6 +1754,19 @@ class AgentExecutionRuntime:
 
         if error_context:
             content_lines.append(f"> *[Model Provider Notice]* {error_context}\n")
+
+        if self.sandbox_service is None or not sandbox_id:
+            content_lines.append(
+                "No workspace model provider is configured and ephemeral sandbox execution is disabled "
+                "in this deployment. Configure a provider credential in Settings -> Integrations to use chat."
+            )
+            return AgentTurnResult(
+                content="\n".join(content_lines),
+                reasoning="No model provider or sandbox is available in this deployment.",
+                tool_calls=tool_records,
+                verification=verification,
+                turns_executed=1,
+            )
 
         # Automatically execute relevant tools against sandbox based on user intention
         if "test" in prompt_lower or "pytest" in prompt_lower or "check" in prompt_lower:

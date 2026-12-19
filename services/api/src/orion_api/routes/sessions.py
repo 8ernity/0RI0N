@@ -58,7 +58,7 @@ from orion_api.services.memory_store import (
 )
 from orion_api.services.provider_credentials import load_workspace_provider_credentials
 from orion_api.services.repository_source import RepositorySource, RepositorySourceError, session_source
-from orion_api.services.sandbox_service import get_sandbox_service
+from orion_api.services.sandbox_service import get_optional_sandbox_service
 from orion_contracts.models import UserRole
 from orion_memory import MemoryEventType, MemoryScope, StructuredHandoffPayload, VerificationStatus
 from orion_orchestrator.agent_runtime import AgentExecutionRuntime, ImageInputError
@@ -757,7 +757,9 @@ async def create_session(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A conversation with this id already exists.")
     sandbox_id = None
     if source is None:
-        sandbox_id = await get_sandbox_service().ensure_session_sandbox(session_id)
+        optional_sandbox = get_optional_sandbox_service()
+        if optional_sandbox is not None:
+            sandbox_id = await optional_sandbox.ensure_session_sandbox(session_id)
 
     initial_images = validate_images(body.initial_attachments)
     title = body.title
@@ -838,7 +840,11 @@ async def create_session(
                 )
             finally:
                 live_activity.finish_run(live_run)
-            session.sandbox_id = runtime.sandbox_service._sessions.get(session.id)
+            session.sandbox_id = (
+                runtime.sandbox_service._sessions.get(session.id)
+                if runtime.sandbox_service is not None
+                else None
+            )
 
             tool_calls_payload = None
             if turn_res.tool_calls:
@@ -886,9 +892,8 @@ async def create_session(
         except Exception as exc:
             if source is not None:
                 await db.rollback()
+                logging.getLogger("orion_api.sessions").exception("Create session agent error: %s", exc)
                 raise RepositorySourceError("REPOSITORY_AGENT_FAILED", "Repository analysis stopped before completion.", 502, error_type=type(exc).__name__).http_error() from exc
-            import logging
-
             logging.getLogger("orion_api.sessions").error("Session agent error: %s", exc)
             agent_msg = Message(
                 id=str(uuid4()),
@@ -1211,9 +1216,10 @@ async def delete_session(
 
     # Clean up sandbox
     if session.sandbox_id:
-        sandbox_service = get_sandbox_service()
-        with contextlib.suppress(Exception):
-            await sandbox_service.adapter.destroy(session.sandbox_id)
+        sandbox_service = get_optional_sandbox_service()
+        if sandbox_service is not None:
+            with contextlib.suppress(Exception):
+                await sandbox_service.adapter.destroy(session.sandbox_id)
 
     await db.delete(session)
     await db.commit()
@@ -1377,7 +1383,11 @@ async def post_message(
             )
         finally:
             live_activity.finish_run(live_run)
-        session.sandbox_id = runtime.sandbox_service._sessions.get(session.id)
+        session.sandbox_id = (
+            runtime.sandbox_service._sessions.get(session.id)
+            if runtime.sandbox_service is not None
+            else None
+        )
 
         # Persist complete tool-call history
         tool_calls_payload = None
@@ -1414,8 +1424,6 @@ async def post_message(
         await db.rollback()
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except Exception as exc:
-        import logging
-
         logging.getLogger("orion_api.sessions").exception("Post message agent error: %s", exc)
         if source is not None:
             await db.rollback()
@@ -1691,10 +1699,15 @@ async def decide_message_draft_pr(
 
     encrypted_payload = verification.get("draft_pr_payload_encrypted")
     payload: dict[str, Any]
+    sandbox_service = get_optional_sandbox_service()
     if isinstance(encrypted_payload, str) and encrypted_payload:
         payload = json.loads(decrypt_token(encrypted_payload))
-    elif session.sandbox_id and session.sandbox_id in get_sandbox_service().adapter.active_sandboxes:
-        payload = await get_sandbox_service().collect_git_changes(session.sandbox_id)
+    elif (
+        sandbox_service is not None
+        and session.sandbox_id
+        and session.sandbox_id in sandbox_service.adapter.active_sandboxes
+    ):
+        payload = await sandbox_service.collect_git_changes(session.sandbox_id)
     else:
         raise HTTPException(
             status_code=409,
@@ -1893,7 +1906,16 @@ async def get_session_changes(
         raise HTTPException(status_code=404, detail="Session not found")
     await _verify_session_access(session, user, db, min_role=UserRole.VIEWER)
 
-    service = get_sandbox_service()
+    service = get_optional_sandbox_service()
+    if service is None:
+        saved = await _saved_proposal_changes(db, session_id)
+        if saved is not None:
+            return saved
+        return SessionChangesResponse(
+            session_id=session_id,
+            available=False,
+            reason="Sandbox execution is disabled in this deployment, so no workspace changes can be shown.",
+        )
     sandbox_id = service._sessions.get(session_id) or session.sandbox_id
     if not sandbox_id or sandbox_id not in service.adapter.active_sandboxes:
         saved = await _saved_proposal_changes(db, session_id)

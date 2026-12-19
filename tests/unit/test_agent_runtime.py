@@ -46,6 +46,34 @@ async def test_agent_runtime_tool_execution(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_disabled_sandbox_degrades_to_github_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hosted staging with SANDBOX_RUNTIME_REQUIRED or execution disabled stays read-only."""
+    from orion_api.config import get_settings
+    from orion_api.services import sandbox_service as sandbox_service_module
+
+    settings = get_settings()
+    monkeypatch.setattr(sandbox_service_module, "_service_instance", None)
+    monkeypatch.setattr(sandbox_service_module, "_adapter", None)
+    monkeypatch.setattr(settings, "enable_sandbox_execution", False)
+    assert sandbox_service_module.get_optional_sandbox_service() is None
+
+    # Even with the execution flag on, staging refuses the local adapter without
+    # SANDBOX_ALLOW_LOCAL; that RuntimeError must degrade instead of crashing chat.
+    monkeypatch.setattr(settings, "enable_sandbox_execution", True)
+    monkeypatch.setattr(settings, "app_env", "staging")
+    monkeypatch.setattr(settings, "sandbox_adapter", "local_isolated")
+    monkeypatch.setattr(settings, "sandbox_allow_local", False)
+    assert sandbox_service_module.get_optional_sandbox_service() is None
+
+    monkeypatch.setattr("orion_orchestrator.agent_runtime.get_optional_sandbox_service", lambda: None)
+    runtime = AgentExecutionRuntime()
+    assert runtime.sandbox_service is None
+    out, meta = await runtime.execute_tool("", "terminal_exec", {"command": "echo hi"})
+    assert meta["error"] == "SANDBOX_EXECUTION_DISABLED"
+    assert "github_read_file" in out
+
+
+@pytest.mark.asyncio
 async def test_agent_multi_turn_reasoning_loop() -> None:
     """Test multi-turn reasoning loop: Model calls write_file -> then finishes."""
     registry = ProviderRegistry()

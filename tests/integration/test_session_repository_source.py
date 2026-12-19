@@ -345,6 +345,74 @@ async def test_premature_final_model_still_gets_real_source_and_scan(auth_client
 
 
 @pytest.mark.asyncio
+async def test_hosted_no_sandbox_repository_chat_uses_github_read_tools(
+    auth_client: httpx.AsyncClient,
+    repo: Repository,
+    github: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ENABLE_SANDBOX_EXECUTION=false chat still analyzes the pinned repo over GitHub reads."""
+    from orion_orchestrator import agent_runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "get_optional_sandbox_service", lambda: None)
+    observed_tool_names: list[list[str]] = []
+
+    class NoSandboxReader:
+        name = "fixture"
+
+        async def complete(self, **kwargs: Any) -> ModelResponse:
+            observed_tool_names.append(sorted(tool.name for tool in (kwargs.get("tools") or [])))
+            messages = kwargs["messages"]
+            if messages[-1]["role"] != "tool":
+                return ModelResponse(
+                    content="Reading source",
+                    provider="fixture",
+                    model="fixture",
+                    tool_calls=[ToolCall(id="read", name="github_read_file", arguments={"path": "src/main.py"})],
+                )
+            assert "def greet" in messages[-1]["content"]
+            return ModelResponse(
+                content="`src/main.py` implements greeting through GitHub source tools.",
+                provider="fixture",
+                model="fixture",
+            )
+
+        def discover_models(self) -> list[str]:
+            return ["fixture"]
+
+    async def runtime(*args: Any) -> AgentExecutionRuntime:
+        registry = ProviderRegistry()
+        registry.register(NoSandboxReader())  # type: ignore[arg-type]
+        result = AgentExecutionRuntime(registry=registry)
+        assert result.sandbox_service is None
+        result._has_active_provider_keys = lambda: True  # type: ignore[method-assign]
+        result._resolve_provider_and_model = lambda *a: ("fixture", "fixture", [])  # type: ignore[method-assign]
+        return result
+
+    monkeypatch.setattr("orion_api.routes.sessions._workspace_runtime", runtime)
+    response = await auth_client.post(
+        "/api/v1/sessions",
+        json={
+            "repo_id": repo.id,
+            "workspace_id": repo.workspace_id,
+            "mode": "autonomous",
+            "initial_prompt": "Explain src/main.py",
+        },
+    )
+    assert response.status_code == 201, response.text
+    data = response.json()
+    assert data["sandbox_id"] is None
+    assert observed_tool_names
+    assert all(
+        set(names) <= {"github_file_tree", "github_read_file"} for names in observed_tool_names
+    )
+    messages = await auth_client.get(f"/api/v1/sessions/{data['id']}/messages")
+    assert messages.status_code == 200
+    assistant = [m for m in messages.json() if m["role"] == "assistant"]
+    assert assistant and "GitHub source tools" in assistant[-1]["content"]
+
+
+@pytest.mark.asyncio
 async def test_repository_analysis_without_provider_fails_explicitly(auth_client, repo, github, monkeypatch):
     from orion_api.services.repository_source import RepositorySource
     async with __import__("contextlib").AsyncExitStack():
