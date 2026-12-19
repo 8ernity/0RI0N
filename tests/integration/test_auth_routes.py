@@ -440,6 +440,67 @@ async def test_desktop_oauth_complete_pending_pairing_requires_explicit_id(clien
 
 
 @pytest.mark.asyncio
+async def test_desktop_oauth_complete_pending_allows_hosted_proxy_clients(client: AsyncClient) -> None:
+    """Hosted deployments complete browser OAuth pairing through non-loopback proxies."""
+    import hashlib
+
+    from httpx import ASGITransport
+
+    nonce = "hosted_proxy_pairing_nonce_1234567890"
+    challenge = hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+    init_res = await client.post("/auth/desktop/pairing/initiate", json={"client_challenge": challenge})
+    assert init_res.status_code == 200
+    pairing_id = init_res.json()["pairing_id"]
+    client_secret = init_res.json()["client_secret"]
+
+    login_res = await client.post(
+        "/auth/login/dev",
+        json={"github_user_id": 777123, "display_name": "Hosted Pairing User", "role": "admin"},
+    )
+    assert login_res.status_code == 200
+    csrf_hdr = {"X-CSRF-Token": login_res.json()["csrf_token"]}
+
+    remote_transport = ASGITransport(app=client._transport.app, client=("203.0.113.25", 44321))
+    async with AsyncClient(transport=remote_transport, base_url=str(client.base_url)) as remote:
+        # Unauthenticated remote callback completion is still rejected
+        unauth_remote = await remote.post(
+            "/auth/desktop/pairing/complete-pending",
+            json={"pairing_id": pairing_id},
+        )
+        assert unauth_remote.status_code == 401
+
+        remote.cookies.update(login_res.cookies)
+
+        # Valid session + CSRF succeeds from a hosted proxy address
+        complete_res = await remote.post(
+            "/auth/desktop/pairing/complete-pending",
+            json={"pairing_id": pairing_id},
+            headers=csrf_hdr,
+        )
+        assert complete_res.status_code == 200, complete_res.text
+        one_time_code = complete_res.json()["one_time_code"]
+
+        # Cookie-auth remote requests without CSRF remain forbidden
+        no_csrf = await remote.post(
+            "/auth/desktop/pairing/complete-pending",
+            json={"pairing_id": pairing_id},
+        )
+        assert no_csrf.status_code == 403
+
+    ex_res = await client.post(
+        "/auth/desktop/pairing/exchange",
+        json={
+            "pairing_id": pairing_id,
+            "client_nonce": nonce,
+            "code": one_time_code,
+            "client_secret": client_secret,
+        },
+    )
+    assert ex_res.status_code == 200
+    assert ex_res.json()["user"]["display_name"] == "Hosted Pairing User"
+
+
+@pytest.mark.asyncio
 async def test_desktop_pairing_security_edge_cases(client: AsyncClient, test_session: AsyncSession) -> None:
     """Covers expired challenge, cross-account hijack, concurrent redemption, and multi-user isolation."""
     import hashlib

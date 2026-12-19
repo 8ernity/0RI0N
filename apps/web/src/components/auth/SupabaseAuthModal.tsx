@@ -21,6 +21,7 @@ import {
   isDesktopEnvironment,
   parsePairingDeepLink,
   startDesktopOAuthPairing,
+  startDesktopPairingRedirect,
 } from "../../lib/desktop-pairing";
 import { useAuth } from "./AuthProvider";
 import { getSupabaseClient } from "../../lib/supabase";
@@ -179,11 +180,17 @@ export function SupabaseAuthModal({ isOpen, onClose }: SupabaseAuthModalProps) {
       }
 
       if (authMode === "magiclink") {
-        const emailRedirectTo = isDesktop
+        let emailRedirectTo: string | undefined = isDesktop
           ? `${api.baseUrl.replace(/\/+$/, "")}/auth/callback`
           : typeof window !== "undefined"
           ? window.location.origin
           : undefined;
+        if (isDesktop) {
+          const { pairing, redirectTo } = await startDesktopPairingRedirect();
+          setPairingState(pairing);
+          setManualPairingCode("");
+          emailRedirectTo = redirectTo;
+        }
         const { error: magicErr } = await sb.auth.signInWithOtp({
           email,
           options: {
@@ -191,7 +198,11 @@ export function SupabaseAuthModal({ isOpen, onClose }: SupabaseAuthModalProps) {
           },
         });
         if (magicErr) throw magicErr;
-        setSuccess("Magic login link sent! Check your email inbox to sign in.");
+        setSuccess(
+          isDesktop
+            ? "Magic login link sent! Open the link in your browser to finish signing in to ORION Desktop."
+            : "Magic login link sent! Check your email inbox to sign in."
+        );
       } else if (authMode === "signup") {
         const { data, error: signUpErr } = await sb.auth.signUp({
           email,

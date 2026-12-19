@@ -48,14 +48,30 @@ export function parsePairingDeepLink(rawUrl: string): { code: string; state: str
   return null;
 }
 
+export interface DesktopPairingRedirect {
+  pairing: DesktopPairingState;
+  redirectTo: string;
+}
+
+export async function startDesktopPairingRedirect(): Promise<DesktopPairingRedirect> {
+  const { nonce, challenge } = await createPairingChallenge();
+  const init = await api.initiateDesktopPairing(challenge);
+  const apiBase = api.baseUrl.replace(/\/+$/, "");
+  return {
+    pairing: {
+      pairingId: init.pairing_id,
+      clientNonce: nonce,
+      clientSecret: init.client_secret,
+    },
+    redirectTo: `${apiBase}/auth/callback?pairing_id=${encodeURIComponent(init.pairing_id)}`,
+  };
+}
+
 export async function startDesktopOAuthPairing(
   sb: SupabaseClient,
   provider: "github" | "google"
 ): Promise<DesktopPairingState | null> {
-  const { nonce, challenge } = await createPairingChallenge();
-  const init = await api.initiateDesktopPairing(challenge);
-  const apiBase = api.baseUrl.replace(/\/+$/, "");
-  const redirectTo = `${apiBase}/auth/callback?pairing_id=${encodeURIComponent(init.pairing_id)}`;
+  const { pairing, redirectTo } = await startDesktopPairingRedirect();
   const { data, error: oauthError } = await sb.auth.signInWithOAuth({
     provider,
     options: {
@@ -71,9 +87,5 @@ export async function startDesktopOAuthPairing(
     return null;
   }
   await openExternalUrl(data.url);
-  return {
-    pairingId: init.pairing_id,
-    clientNonce: nonce,
-    clientSecret: init.client_secret,
-  };
+  return pairing;
 }

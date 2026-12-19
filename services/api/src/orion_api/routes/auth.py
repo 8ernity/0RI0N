@@ -787,19 +787,18 @@ class CompletePendingPairingRequest(BaseModel):
 
 @router.post("/desktop/pairing/complete-pending")
 async def complete_pending_desktop_pairing(
-    request: Request,
     req: CompletePendingPairingRequest,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, str]:
-    """Completes a specific loopback desktop pairing after browser SSO callback."""
-    client_host = request.client.host if request.client else "unknown"
-    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient", "testserver"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="LOOPBACK_REQUIRED: Pending auto-pairing is restricted to loopback requests.",
-        )
+    """Completes a desktop pairing after browser SSO/OAuth callback.
 
+    Requires an authenticated user session and, for cookie auth, a valid CSRF
+    token (enforced by CSRFMiddleware). Redemption of the returned one-time
+    code still requires the initiating desktop's client_secret and nonce
+    preimage, so this endpoint must remain reachable through hosted proxies
+    where ``request.client.host`` is not a loopback address.
+    """
     normalized_pid = _parse_pairing_uuid(req.pairing_id)
     one_time_code = await _atomic_authorize_pairing(db, pairing_id=normalized_pid, user_id=user.id)
     return {"status": "authorized", "pairing_id": normalized_pid, "one_time_code": one_time_code}
