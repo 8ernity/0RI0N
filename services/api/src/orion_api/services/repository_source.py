@@ -79,7 +79,9 @@ class RepositorySource:
         path_suffix = f"/{suffix.lstrip('/')}" if suffix else ""
         url = f"https://api.github.com/repos/{self.repo.full_name}{path_suffix}"
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            # GitHub answers 301 Moved Permanently (Location: /repositories/{id}) when the
+            # stored owner/repo name is stale after a rename; follow it or every source read fails.
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
                 response = await client.get(url, headers=headers, params=params)
             response.raise_for_status()
             result = response.json()
