@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Server, X, CheckCircle, AlertTriangle } from "lucide-react";
+import { HOSTED_BACKEND_URL, LOCAL_BACKEND_URL } from "../backend-target";
 
 interface BackendConnectionModalProps {
   isOpen: boolean;
@@ -56,7 +57,7 @@ export function BackendConnectionModal({
               type="text"
               value={targetUrl}
               onChange={(e) => setTargetUrl(e.target.value)}
-              placeholder="https://api.orion-platform.io or http://127.0.0.1:8000"
+              placeholder={`${HOSTED_BACKEND_URL} or ${LOCAL_BACKEND_URL}`}
               className="w-full rounded-lg border border-[#333] bg-[#0E0E0E] px-3 py-2 text-xs font-mono text-white placeholder-[#666] focus:border-[#10A37F] focus:outline-none"
             />
             <p className="mt-1.5 text-[11px] text-[#777]">
@@ -67,14 +68,25 @@ export function BackendConnectionModal({
           <div className="space-y-2">
             <button
               type="button"
-              onClick={() => setTargetUrl("http://127.0.0.1:8000")}
+              onClick={() => setTargetUrl(HOSTED_BACKEND_URL)}
+              className="w-full text-left rounded border border-[#10A37F]/40 bg-[#1E1E1E] p-2 hover:border-[#10A37F] transition-colors"
+            >
+              <div className="text-xs font-medium text-white flex items-center justify-between">
+                <span>ORION Cloud (Hosted)</span>
+                <span className="text-[10px] text-[#10A37F]">Recommended</span>
+              </div>
+              <div className="text-[11px] font-mono text-[#888]">{HOSTED_BACKEND_URL}</div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTargetUrl(LOCAL_BACKEND_URL)}
               className="w-full text-left rounded border border-[#2D2D2D] bg-[#1E1E1E] p-2 hover:border-[#10A37F]/50 transition-colors"
             >
               <div className="text-xs font-medium text-white flex items-center justify-between">
                 <span>Local Server (Port 8000)</span>
-                <span className="text-[10px] text-[#10A37F]">Default Port</span>
+                <span className="text-[10px] text-[#888]">Developer</span>
               </div>
-              <div className="text-[11px] font-mono text-[#888]">http://127.0.0.1:8000</div>
+              <div className="text-[11px] font-mono text-[#888]">{LOCAL_BACKEND_URL}</div>
             </button>
             <button
               type="button"

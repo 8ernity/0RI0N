@@ -27,14 +27,14 @@ fn default_environment() -> String {
 impl Default for BackendProfile {
     fn default() -> Self {
         Self {
-            id: "local-dev".to_string(),
-            name: "Local Development".to_string(),
-            url: "http://127.0.0.1:8000".to_string(),
-            is_local: true,
-            environment: "development".to_string(),
+            id: "orion-cloud".to_string(),
+            name: "ORION Cloud".to_string(),
+            url: "https://orion-8ernity.onrender.com".to_string(),
+            is_local: false,
+            environment: "production".to_string(),
             user_id: None,
             workspace_id: None,
-            instance_id: Some("orion-api-local-8000".to_string()),
+            instance_id: Some("orion-api-hosted".to_string()),
         }
     }
 }
@@ -132,5 +132,13 @@ mod tests {
         assert!(validate_backend_url("http://127.0.0.1:8000").is_ok());
         assert!(validate_backend_url("http://localhost:8000").is_ok());
         assert!(validate_backend_url("http://remote-insecure.com").is_err());
+    }
+
+    #[test]
+    fn test_default_backend_is_hosted_https() {
+        let profile = BackendProfile::default();
+        assert!(!profile.is_local);
+        assert_eq!(profile.url, "https://orion-8ernity.onrender.com");
+        assert!(validate_backend_url(&profile.url).is_ok());
     }
 }

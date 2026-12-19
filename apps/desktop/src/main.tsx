@@ -2,9 +2,10 @@ import { StrictMode } from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "./App";
 import { api } from "@web/lib/api-client";
+import { HOSTED_BACKEND_URL } from "./backend-target";
 import "./index.css";
 
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
+const DEFAULT_BACKEND_URL = HOSTED_BACKEND_URL;
 
 function normalizeUrl(url: string): string {
   return url.trim().replace(/\/+$/, "");
