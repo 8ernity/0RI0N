@@ -169,6 +169,26 @@ def test_classification_prevents_unverified_or_failed_repairs_from_becoming_veri
     assert ev_ok == MemoryEventType.REPAIR_VERIFIED
     assert st_ok == VerificationStatus.VERIFIED
 
+    # Regression test for zero-failure summary
+    ev_zero, st_zero, _, _ = classify_engineering_event(
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        scope=MemoryScope.REPOSITORY,
+        title="Fix connection pool",
+        summary="Fix applied",
+        evidence={"verification_summary": "10 passed, 0 failed"},
+    )
+    assert st_zero == VerificationStatus.VERIFIED
+
+    # Regression test for real failure summary
+    ev_fail_sum, st_fail_sum, _, _ = classify_engineering_event(
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        scope=MemoryScope.REPOSITORY,
+        title="Fix connection pool",
+        summary="Fix applied",
+        evidence={"verification_summary": "10 passed, 1 failed"},
+    )
+    assert st_fail_sum == VerificationStatus.UNVERIFIED
+
     keep_chat, _ = should_remember_event(
         event_type=MemoryEventType.TASK_COMPLETED,
         title="Hmm",
