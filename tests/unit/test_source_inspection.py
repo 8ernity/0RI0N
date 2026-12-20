@@ -61,6 +61,37 @@ def test_source_selection_prefers_app_code_over_alembic_migrations():
     assert result[0] == "backend/app/routes.py"
 
 
+def test_source_selection_prioritizes_handoff_paths_in_mention_order():
+    from orion_orchestrator.source_inspection import paths_mentioned_in_text
+
+    paths = [
+        "services/api/src/orion_api/config.py",
+        "services/api/src/orion_api/db/session.py",
+        "src/auth.py",
+        ".github/workflows/ci.yml",
+    ]
+    handoff = (
+        "Handoff: fix services/api/src/orion_api/config.py then "
+        "services/api/src/orion_api/db/session.py; ignore .github/workflows/ci.yml"
+    )
+    mentioned = paths_mentioned_in_text(handoff, paths)
+    assert mentioned == [
+        "services/api/src/orion_api/config.py",
+        "services/api/src/orion_api/db/session.py",
+        ".github/workflows/ci.yml",
+    ]
+    result = source_candidates(
+        paths,
+        "Implement the fix from the handoff and prepare a Draft PR",
+        [],
+        preferred_paths=mentioned[:2],
+    )
+    assert result[:2] == [
+        "services/api/src/orion_api/config.py",
+        "services/api/src/orion_api/db/session.py",
+    ]
+
+
 def test_scanner_selection_and_coverage(tmp_path):
     from orion_worker.security_scanner import SecurityScanningEngine
 

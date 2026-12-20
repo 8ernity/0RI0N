@@ -2,6 +2,7 @@
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 from orion_worker.sandbox import LocalIsolatedSandboxAdapter
@@ -61,6 +62,25 @@ async def test_sandbox_environment_sanitization() -> None:
     assert "ENV_MATCH=False" in res["stdout"]
 
     await adapter.destroy(sandbox_id)
+
+
+def test_sandbox_exec_path_prepends_project_virtualenv(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Sandbox commands resolve the project venv's pytest/python before system tools."""
+    from orion_worker import sandbox
+
+    venv_bin = tmp_path / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    venv_bin.mkdir(parents=True)
+    exe_bin = tmp_path / "other-venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    exe_bin.mkdir(parents=True)
+    monkeypatch.setattr(sandbox, "_WORKSPACE_ROOT", tmp_path)
+    monkeypatch.setattr(sandbox.sys, "executable", str(exe_bin / "python.exe"))
+    monkeypatch.setenv("PATH", os.pathsep.join(["/usr/bin", str(venv_bin)]))
+
+    entries = sandbox._sandbox_exec_path().split(os.pathsep)
+
+    assert entries[:2] == [str(venv_bin), str(exe_bin)]
+    assert entries.count(str(venv_bin)) == 1
+    assert "/usr/bin" in entries
 
 
 @pytest.mark.asyncio

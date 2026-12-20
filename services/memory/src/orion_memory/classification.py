@@ -15,6 +15,8 @@ _TRIVIAL_CHAT_RE = re.compile(
     r"^(?:hi|hello|hey|ok|okay|hmm|thanks|thank you|oi|yo|test|ping)[.!?\s]*$",
     re.IGNORECASE,
 )
+_ZERO_FAILURE_RE = re.compile(r"\b0\s+(?:failed|failures?|errors?)\b")
+_ZERO_PASSED_RE = re.compile(r"\b0\s+passed\b")
 
 
 def has_confirmed_failure_evidence(evidence: dict[str, Any] | None) -> bool:
@@ -65,11 +67,11 @@ def has_positive_verification_evidence(evidence: dict[str, Any] | None) -> bool:
         return True
 
     test_summary = str(evidence.get("verification_summary") or "").strip().lower()
+    test_summary = _ZERO_PASSED_RE.sub("", _ZERO_FAILURE_RE.sub("", test_summary))
     return bool(
         test_summary
-        and any(kw in test_summary for kw in ("passed", "0 failed", "verified cleanly", "checks green"))
-        and "failed" not in test_summary
-        and "error" not in test_summary
+        and any(kw in test_summary for kw in ("passed", "verified cleanly", "checks green"))
+        and not any(kw in test_summary for kw in ("failed", "failure", "error"))
     )
 
 

@@ -270,3 +270,25 @@ def test_enable_windows_dark_menus_opts_in_process_and_tray_windows(monkeypatch)
         (133, (202, True)),
         (136, ()),
     ]
+
+
+def test_supervisor_environment_prepends_project_venv_to_path(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    venv_bin = tmp_path / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+    venv_bin.mkdir(parents=True)
+    monkeypatch.setenv("PATH", "C:/Windows/System32")
+    env = background.ApiSupervisor(tmp_path).environment()
+    assert env["ORION_EMBEDDED_WORKER"] == "true"
+    path_key = next(key for key in env if key.upper() == "PATH")
+    entries = env[path_key].split(os.pathsep)
+    assert entries[0] == str(venv_bin)
+    assert "C:/Windows/System32" in entries
+
+    # Already-first venv entry is not duplicated.
+    monkeypatch.setenv("PATH", os.pathsep.join([str(venv_bin), "C:/Windows/System32"]))
+    env_again = background.ApiSupervisor(tmp_path).environment()
+    entries_again = env_again[next(key for key in env_again if key.upper() == "PATH")].split(os.pathsep)
+    assert entries_again.count(str(venv_bin)) == 1
+    assert entries_again[0] == str(venv_bin)

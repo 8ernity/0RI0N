@@ -20,6 +20,29 @@ logger = logging.getLogger(__name__)
 _WIN_SUBPROCESS_KWARGS: dict[str, Any] = (
     {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if sys.platform == "win32" else {}
 )
+_WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
+
+
+def _sandbox_exec_path() -> str:
+    """Prepends the project virtualenv so sandbox `pytest`/`uv` resolve project deps."""
+    current = os.environ.get("PATH", "")
+    entries = [entry for entry in current.split(os.pathsep) if entry]
+    venv_dir = "Scripts" if sys.platform == "win32" else "bin"
+    candidates = [
+        _WORKSPACE_ROOT / ".venv" / venv_dir,
+        Path(sys.executable).parent,
+    ]
+    ordered: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate.is_dir():
+            continue
+        key = os.path.normcase(os.path.normpath(str(candidate)))
+        if key not in seen:
+            seen.add(key)
+            ordered.append((key, str(candidate)))
+    remaining = [entry for entry in entries if os.path.normcase(os.path.normpath(entry)) not in seen]
+    return os.pathsep.join([text for _, text in ordered] + remaining)
 
 
 def _git_environment() -> dict[str, str]:
@@ -354,7 +377,7 @@ class LocalIsolatedSandboxAdapter:
         npm_cache_dir = self.base_dir / ".npm-cache"
         npm_cache_dir.mkdir(parents=True, exist_ok=True)
         sanitized_env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": _sandbox_exec_path(),
             "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
             "TEMP": str(temp_dir),
             "TMP": str(temp_dir),
@@ -364,7 +387,7 @@ class LocalIsolatedSandboxAdapter:
             "NPM_CONFIG_CACHE": str(npm_cache_dir),
         }
 
-        cmd_exe = shutil.which(argv[0]) or argv[0]
+        cmd_exe = shutil.which(argv[0], path=sanitized_env["PATH"]) or argv[0]
         exec_argv = [cmd_exe] + list(argv[1:])
 
         proc = None

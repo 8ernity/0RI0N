@@ -43,6 +43,7 @@ htmlcov/
 target/
 src-tauri/target/
 orion-desktop.exe
+ORION-Setup-x64.exe
 uninstall.exe
 WebView2Loader.dll
 

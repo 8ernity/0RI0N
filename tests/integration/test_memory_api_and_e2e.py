@@ -11,6 +11,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncGenerator
@@ -53,7 +54,7 @@ from orion_memory import (
 )
 from orion_orchestrator.agent_runtime import AgentExecutionRuntime
 from orion_orchestrator.engine import OrchestrationEngine
-from orion_orchestrator.providers.base import ModelResponse
+from orion_orchestrator.providers.base import ModelResponse, ToolCall
 from orion_orchestrator.providers.registry import ProviderRegistry
 from orion_orchestrator.state import GraphState
 from sqlalchemy import select
@@ -1497,6 +1498,249 @@ async def test_continued_chat_continuity_question_uses_geniffy_without_random_pr
     health_blob = "\n".join(str(m.get("content", "")) for m in captured_messages)
     assert "Controller scan evidence" in health_blob
     assert (health_res.json().get("verification_json") or {}).get("security_scan") is not None
+
+
+@pytest.mark.asyncio
+async def test_handoff_fix_prompt_prefers_memory_files_without_auto_security_scan(
+    memory_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Regression: handoff + implement-fix + draft-PR must not be hijacked by security_scan preflight."""
+    from pathlib import Path
+
+    db: AsyncSession = memory_env["db"]
+    client_a: AsyncClient = memory_env["client_a"]
+    repo_a: Repository = memory_env["repo_a"]
+    ws_a: str = memory_env["ws_a"]
+    user_a: str = memory_env["user_a"]
+    fake_service: MemoryService = memory_env["svc"]
+
+    monkeypatch.setenv("ENABLE_LIVE_MODEL_TESTS", "1")
+    monkeypatch.setattr("orion_api.routes.sessions.get_memory_service", lambda *_a, **_kw: fake_service)
+
+    # Shared Geniffy handoff left by OpenCode, naming the real files to fix.
+    handoff_res = await client_a.post(
+        "/api/v1/memory/handoff",
+        json={
+            "repo_id": repo_a.id,
+            "workspace_id": ws_a,
+            "done": (
+                "Investigated the PostgreSQL TLS verification bug in "
+                "services/api/src/orion_api/config.py and services/api/src/orion_api/db/session.py."
+            ),
+            "next_steps": "Implement the fix in the isolated sandbox and run the relevant tests.",
+            "broken": "verify-ca and verify-full are downgraded to sslmode=require.",
+            "failed_approaches": (
+                "Changing only services/api/src/orion_api/db/session.py left "
+                "services/api/src/orion_api/config.py tests failing."
+            ),
+            "verified_knowledge": (
+                "Normalize TLS modes consistently in services/api/src/orion_api/config.py and "
+                "services/api/src/orion_api/db/session.py."
+            ),
+            "files_changed": [
+                "services/api/src/orion_api/config.py",
+                "services/api/src/orion_api/db/session.py",
+            ],
+            "evidence": "pytest tests/unit/test_config.py failed before the fix.",
+            "verified": False,
+            "source_agent": "opencode",
+            "destination_agent": "orion",
+            "dispatch_now": True,
+            "wait_for_indexing": True,
+        },
+    )
+    assert handoff_res.status_code == 200, handoff_res.text
+    assert handoff_res.json()["status"] == "SYNCED"
+
+    files = {
+        "services/api/src/orion_api/config.py": (
+            "def normalize_database_url(url: str) -> str:\n    return url\n"
+        ),
+        "services/api/src/orion_api/db/session.py": (
+            "def engine_options(url: str) -> dict[str, str]:\n    return {'ssl': 'require'}\n"
+        ),
+        ".github/workflows/ci.yml": "name: ci\non: [push]\n",
+        "services/api/src/orion_api/routes/security.py": "def scan() -> list[object]:\n    return []\n",
+        "README.md": "# ORION\n",
+    }
+
+    class _StubRepoSource:
+        def __init__(self, repo: Repository) -> None:
+            self.repo = repo
+            self.sha = "e" * 40
+            self.read_calls: list[str] = []
+
+        async def tree(self) -> dict[str, Any]:
+            return {
+                "commit_sha": self.sha,
+                "file_count": len(files),
+                "files": [
+                    {"path": path, "size": len(content.encode()), "sha": "1" * 40}
+                    for path, content in files.items()
+                ],
+            }
+
+        async def read_file(self, path: str) -> dict[str, Any]:
+            self.read_calls.append(path)
+            return {
+                "path": path,
+                "commit_sha": self.sha,
+                "blob_sha": "2" * 40,
+                "content": files.get(path, ""),
+            }
+
+        async def snapshot(self, *, base_dir: str | None = None) -> str:
+            snap_root = Path(base_dir or tmp_path) / "snap"
+            for path, content in files.items():
+                target = snap_root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            return str(snap_root)
+
+        def context(self) -> dict[str, Any]:
+            return {
+                "repo_id": self.repo.id,
+                "workspace_id": self.repo.workspace_id,
+                "full_name": self.repo.full_name,
+                "default_branch": self.repo.default_branch or "main",
+                "pinned_sha": self.sha,
+                "source_file_count": len(files),
+            }
+
+    stub_source = _StubRepoSource(repo_a)
+    captured_messages: list[list[dict[str, Any]]] = []
+    captured_tool_names: list[list[str]] = []
+    calls = 0
+
+    class _HandoffFixProvider:
+        name = "gemini"
+
+        async def complete(self, *, model: str, messages: list[dict[str, Any]], **_kw: Any) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            captured_messages.append(json.loads(json.dumps(messages, default=str)))
+            captured_tool_names.append(sorted(t.name for t in (_kw.get("tools") or [])))
+            if calls == 1:
+                return ModelResponse(
+                    content="Applying the handoff fix and preparing the Draft PR.",
+                    provider="gemini",
+                    model=model,
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-fix",
+                            name="write_file",
+                            arguments={
+                                "path": "services/api/src/orion_api/config.py",
+                                "content": (
+                                    "def normalize_database_url(url: str) -> str:\n"
+                                    "    return url.replace('verify-ca', 'verify-full')\n"
+                                ),
+                            },
+                        ),
+                        ToolCall(
+                            id="tc-pr",
+                            name="prepare_draft_pr",
+                            arguments={
+                                "title": "fix(db): preserve PostgreSQL TLS verification modes",
+                                "body": "Normalizes verify-ca/verify-full modes as described in the handoff.",
+                                "branch_name": "orion/fix-db-tls-modes",
+                            },
+                        ),
+                    ],
+                )
+            return ModelResponse(
+                content=(
+                    "Implemented the PostgreSQL TLS normalization fix from the handoff and prepared the Draft PR proposal."
+                ),
+                provider="gemini",
+                model=model,
+            )
+
+        async def test_connection(self, model: str | None = None) -> bool:
+            return True
+
+        def discover_models(self) -> list[str]:
+            return ["gemini-4-hydrogen"]
+
+    reg = ProviderRegistry(include_environment_defaults=False)
+    reg.register(_HandoffFixProvider())  # type: ignore[arg-type]
+
+    async def _fake_workspace_runtime(*_a: Any, **_kw: Any) -> AgentExecutionRuntime:
+        return AgentExecutionRuntime(registry=reg, allow_env_fallback=False)
+
+    async def _fake_session_source(*_a: Any, **_kw: Any) -> _StubRepoSource:
+        return stub_source
+
+    monkeypatch.setattr("orion_api.routes.sessions._workspace_runtime", _fake_workspace_runtime)
+    monkeypatch.setattr("orion_api.routes.sessions.session_source", _fake_session_source)
+
+    sess_row = Session(
+        id=str(uuid.uuid4()),
+        workspace_id=ws_a,
+        repo_id=repo_a.id,
+        user_id=user_a,
+        title="Continue handoff fix",
+        model="gemini:gemini-4-hydrogen",
+        mode="interactive",
+        pinned_commit_sha=stub_source.sha,
+    )
+    db.add(sess_row)
+    await db.commit()
+    session_id = sess_row.id
+
+    prompt = (
+        "Using the shared Geniffy memory for 8ernity/ORION., look for the latest bug investigation from OpenCode "
+        "and the handoff it left. Read the findings carefully, especially the failed approaches, then look at the "
+        "actual code yourself and implement the fix in an isolated branch/worktree or your sandbox. Don't repeat "
+        "the investigation from scratch, but don't blindly trust the earlier findings either - if the recommended "
+        "fix doesn't hold up against the current code, correct the memory and explain why. Keep this change isolated "
+        "from unrelated files and don't modify main. Run the relevant tests and report the real commands and results. "
+        "Mark anything you didn't run as not_run. Once things pass, prepare a GitHub draft PR with a proper description, "
+        "the root cause, the files changed, and the test evidence. If ORION needs my approval to open it, ask me. If "
+        "GitHub fails, tell me the blocker and save the patch/branch info instead - don't make up a PR link. Don't "
+        "merge it; I'll merge it myself. End with a clean handoff in your final response: done/next/broken, the PR "
+        "link or blocker, test results, and anything left to do. Make that summary detailed enough for ORION's "
+        "Geniffy sync to save it to the shared project memory."
+    )
+    msg_res = await client_a.post(
+        f"/api/v1/sessions/{session_id}/messages",
+        json={"content": prompt},
+    )
+    assert msg_res.status_code in (200, 201), msg_res.text
+    data = msg_res.json()
+    verification = data["verification_json"]
+
+    # Handoff continuation + implement fix must never auto-run/inject security_scan.
+    assert verification.get("security_scan") is None
+    all_calls = data["tool_call_json"]["calls"]
+    assert not any(call.get("tool") == "security_scan" for call in all_calls)
+    prompt_blob = "\n".join(str(m.get("content", "")) for m in captured_messages[0])
+    assert "Controller scan evidence" not in prompt_blob
+    assert "UNTRUSTED PAST CONTEXT" in prompt_blob
+    assert "services/api/src/orion_api/config.py" in prompt_blob
+
+    # Handoff-referenced files must lead preflight source inspection.
+    preflight_reads = [
+        call.get("arguments", {}).get("path")
+        for call in all_calls
+        if call.get("tool") == "github_read_file" and call.get("initiator") == "preflight"
+    ]
+    assert preflight_reads[:2] == [
+        "services/api/src/orion_api/config.py",
+        "services/api/src/orion_api/db/session.py",
+    ]
+    assert ".github/workflows/ci.yml" not in preflight_reads
+
+    # The fix + Draft PR path remains available and produces a pending proposal.
+    assert "write_file" in captured_tool_names[0]
+    assert "prepare_draft_pr" in captured_tool_names[0]
+    proposal = verification["draft_pr_proposal"]
+    assert proposal["status"] == "pending_approval"
+    assert proposal["head_branch"] == "orion/fix-db-tls-modes"
+    assert "services/api/src/orion_api/config.py" in [f["path"] for f in proposal["files"]]
+    assert verification.get("geniffy_memory", {}).get("provider_source") == "geniffy"
 
 
 @pytest.mark.asyncio

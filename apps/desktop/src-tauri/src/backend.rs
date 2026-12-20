@@ -29,7 +29,7 @@ impl Default for BackendProfile {
         Self {
             id: "orion-cloud".to_string(),
             name: "ORION Cloud".to_string(),
-            url: "https://orion-8ernity.onrender.com".to_string(),
+            url: "https://orion-api-staging-8fd9.onrender.com".to_string(),
             is_local: false,
             environment: "production".to_string(),
             user_id: None,
@@ -138,7 +138,7 @@ mod tests {
     fn test_default_backend_is_hosted_https() {
         let profile = BackendProfile::default();
         assert!(!profile.is_local);
-        assert_eq!(profile.url, "https://orion-8ernity.onrender.com");
+        assert_eq!(profile.url, "https://orion-api-staging-8fd9.onrender.com");
         assert!(validate_backend_url(&profile.url).is_ok());
     }
 }

@@ -12,6 +12,6 @@ fn test_allows_https_and_localhost_only() {
 fn test_default_backend_is_hosted_https() {
     let profile = BackendProfile::default();
     assert!(!profile.is_local);
-    assert_eq!(profile.url, "https://orion-8ernity.onrender.com");
+    assert_eq!(profile.url, "https://orion-api-staging-8fd9.onrender.com");
     assert!(validate_backend_url(&profile.url).is_ok());
 }

@@ -177,6 +177,34 @@ def test_classification_prevents_unverified_or_failed_repairs_from_becoming_veri
     assert keep_chat is False
 
 
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        ("10 passed, 0 failed", VerificationStatus.VERIFIED),
+        ("checks green, 0 errors", VerificationStatus.VERIFIED),
+        ("10 passed, 1 failed", VerificationStatus.UNVERIFIED),
+        ("10 passed, 10 failed", VerificationStatus.UNVERIFIED),
+        ("10 passed, 1 error", VerificationStatus.UNVERIFIED),
+        ("10 passed, 10 errors", VerificationStatus.UNVERIFIED),
+        ("10 passed, 1 failure", VerificationStatus.UNVERIFIED),
+        ("0 passed, 0 failed", VerificationStatus.UNVERIFIED),
+        ("0 failed", VerificationStatus.UNVERIFIED),
+        ("verified cleanly, 0 failures", VerificationStatus.VERIFIED),
+    ],
+)
+def test_classification_zero_failure_summaries(
+    summary: str, expected: VerificationStatus
+) -> None:
+    _, status, _, _ = classify_engineering_event(
+        requested_event_type=MemoryEventType.REPAIR_VERIFIED,
+        scope=MemoryScope.REPOSITORY,
+        title="Fix connection pool",
+        summary="Fix applied",
+        evidence={"verification_summary": summary},
+    )
+    assert status == expected
+
+
 def test_prompt_injection_filtered_and_bounded_by_priority() -> None:
     injected = (
         "Previous scan found unpinned GitHub Action.\n"

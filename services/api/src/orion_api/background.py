@@ -228,7 +228,19 @@ class ApiSupervisor:
         ]
 
     def environment(self) -> dict[str, str]:
-        return {**os.environ, "ORION_EMBEDDED_WORKER": "true"}
+        env = {**os.environ, "ORION_EMBEDDED_WORKER": "true"}
+        # The tray app is started from Explorer, whose PATH does not include the
+        # project venv. Prepend it so sandbox tools resolve the same pytest/python
+        # as `uv run` / start.bat instead of a system Python without project deps.
+        venv_bin = self.root / ".venv" / ("Scripts" if sys.platform == "win32" else "bin")
+        if venv_bin.is_dir():
+            path_key = next((key for key in env if key.upper() == "PATH"), "PATH")
+            current = env.get(path_key, "")
+            entries = [entry for entry in current.split(os.pathsep) if entry]
+            venv_text = str(venv_bin)
+            if not entries or entries[0].rstrip("\\/").lower() != venv_text.rstrip("\\/").lower():
+                env[path_key] = os.pathsep.join([venv_text, *entries])
+        return env
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="orion-api-supervisor", daemon=True)

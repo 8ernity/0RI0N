@@ -1,5 +1,6 @@
 """Unit tests for AgentExecutionRuntime and tool execution."""
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +250,45 @@ async def test_sticky_fallback_pins_working_model_across_turns() -> None:
     assert "Completed cleanly" in res.content
 
 
+def test_security_scan_intent_separation_for_handoff_fix_prompt() -> None:
+    from orion_orchestrator import agent_runtime as runtime_module
+
+    handoff_prompt = (
+        "Using the shared Geniffy memory for 8ernity/ORION., look for the latest bug investigation from "
+        "OpenCode and the handoff it left. Read the findings carefully, especially the failed approaches, "
+        "then look at the actual code yourself and implement the fix in an isolated branch/worktree or your "
+        "sandbox. Once things pass, prepare a GitHub draft PR with a proper description."
+    )
+    fix_intent = bool(runtime_module._FIX_INTENT_RE.search(handoff_prompt))
+    pr_intent = bool(runtime_module._DRAFT_PR_INTENT_RE.search(handoff_prompt))
+    memory_continuity = bool(runtime_module._MEMORY_CONTINUITY_RE.search(handoff_prompt))
+    explicit_scan = bool(runtime_module._EXPLICIT_SECURITY_SCAN_RE.search(handoff_prompt))
+    remediation = bool(runtime_module._REMEDIATION_TERM_RE.search(handoff_prompt))
+
+    assert fix_intent and pr_intent and memory_continuity
+    assert not explicit_scan
+    assert not remediation
+    assert not (explicit_scan or (remediation and not (memory_continuity and (fix_intent or pr_intent))))
+
+    for explicit_prompt in (
+        "Find vulnerabilities in the repo.",
+        "Search for the remaining issues in this repo.",
+        "Check if all things are okay in this repo or there is something wrong.",
+        "Audit vulnerabilities",
+        "Continue from the handoff and run a security scan of the repo.",
+    ):
+        assert runtime_module._EXPLICIT_SECURITY_SCAN_RE.search(explicit_prompt), explicit_prompt
+
+    # A concrete handoff fix mentioning security is not silently re-routed to repo scanning.
+    handoff_security_fix = (
+        "Continue from the handoff and fix the security vulnerability in config.py, then prepare a Draft PR."
+    )
+    assert runtime_module._FIX_INTENT_RE.search(handoff_security_fix)
+    assert runtime_module._MEMORY_CONTINUITY_RE.search(handoff_security_fix)
+    assert not runtime_module._EXPLICIT_SECURITY_SCAN_RE.search(handoff_security_fix)
+    assert runtime_module._REMEDIATION_TERM_RE.search(handoff_security_fix)
+
+
 def test_workflow_exclusion_and_history_sanitization(tmp_path: Path) -> None:
     from orion_orchestrator.agent_runtime import _EXCLUDE_WORKFLOWS_RE, _sanitize_history_assistant
     from orion_worker.security_scanner import SecurityScanningEngine
@@ -352,3 +392,535 @@ async def test_dependency_prompt_prioritizes_package_json_and_lockfile_timeout_r
     assert prov == "gemini"
     assert mod == "gemini-4-hydrogen"
     assert ("gemini", "gemini-3.1-flash-lite") in fallbacks
+
+
+@pytest.mark.asyncio
+async def test_write_file_blocks_json_escaped_and_truncated_overwrites(tmp_path: Path) -> None:
+    """Escaped JSON pages and partial-file overwrites are rejected before corrupting source."""
+    from types import SimpleNamespace
+
+    from orion_api.services.sandbox_service import SandboxService
+    from orion_worker.sandbox import LocalIsolatedSandboxAdapter
+
+    svc = SandboxService(LocalIsolatedSandboxAdapter(tmp_path / "sbx"))
+    sbx_id = await svc.ensure_session_sandbox("sess-write-guard")
+    root = svc.get_sandbox_root(sbx_id)
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    runtime = AgentExecutionRuntime(sandbox_service=svc)
+    repo = SimpleNamespace(sha="a" * 40)
+
+    original = "".join(f"line {i:04d}: " + "x" * 40 + "\n" for i in range(200))
+    out, meta = await runtime.execute_tool(
+        sbx_id, "write_file", {"path": "src/big.py", "content": original}
+    )
+    assert meta["status"] == "ok", out
+    assert (await svc.read_file(sbx_id, "src/big.py"))["content"] == original
+
+    # JSON-escaped content (literal \n and \" but no real line breaks) must not be written.
+    escaped = '\\"\\"\\"doc\\"\\"\\"\\n' + "\\n".join(f"x = {i}" for i in range(30)) + "\\n"
+    out, meta = await runtime.execute_tool(
+        sbx_id, "write_file", {"path": "src/escaped.py", "content": escaped}
+    )
+    assert meta["status"] == "blocked"
+    assert meta["error"] == "JSONEscapedContent"
+    assert not (root / "src" / "escaped.py").exists()
+
+    # Writing only the first page of a larger file is rejected until every page was read.
+    out, meta = await runtime.execute_tool(
+        sbx_id,
+        "read_file",
+        {"path": "src/big.py", "limit": 4000},
+        repository_source=repo,
+    )
+    assert meta["status"] == "ok"
+    page = json.loads(out)
+    assert page["next_offset"] == 4000
+    out, meta = await runtime.execute_tool(
+        sbx_id, "write_file", {"path": "src/big.py", "content": page["content"]}
+    )
+    assert meta["status"] == "blocked"
+    assert meta["error"] == "TruncatedOverwrite"
+    assert (await svc.read_file(sbx_id, "src/big.py"))["content"] == original
+
+    offset = page["next_offset"]
+    while offset is not None:
+        out, meta = await runtime.execute_tool(
+            sbx_id,
+            "read_file",
+            {"path": "src/big.py", "offset": offset, "limit": 4000},
+            repository_source=repo,
+        )
+        assert meta["status"] == "ok"
+        offset = json.loads(out)["next_offset"]
+
+    replacement = original[:1500]
+    out, meta = await runtime.execute_tool(
+        sbx_id, "write_file", {"path": "src/big.py", "content": replacement}
+    )
+    assert meta["status"] == "ok", out
+    assert (await svc.read_file(sbx_id, "src/big.py"))["content"] == replacement
+
+
+@pytest.mark.parametrize(
+    "command,expected",
+    [
+        ("pytest tests/unit/test_memory_service.py -q", True),
+        ("uv run pytest tests/unit/test_memory_service.py -q", True),
+        ("uv run --extra dev pytest tests/unit/test_memory_service.py -q", True),
+        ("uv run --python 3.11 python -m pytest tests/unit/test_memory_service.py -q", True),
+        ("python -m pytest tests/unit", True),
+        ("python -X utf8 -m pytest tests/unit", True),
+        ("npx vitest run", True),
+        ("npm test", True),
+        ("npm run test", True),
+        ("cargo test", True),
+        ("go test ./...", True),
+        ("pytest --collect-only", False),
+        ("uv run pytest --version", False),
+        ("echo pytest", False),
+        ("uv run ruff check .", False),
+    ],
+)
+def test_test_runner_recognizes_project_runner_wrappers(command: str, expected: bool) -> None:
+    from orion_orchestrator.agent_runtime import _test_runner
+
+    assert _test_runner(command) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code,expect_proposal", [(4, False), (0, True)])
+async def test_explicit_prepare_draft_pr_respects_uv_run_pytest_outcome(
+    tmp_path: Path, exit_code: int, expect_proposal: bool
+) -> None:
+    """`uv run pytest` is tracked as a test run; failed runs block prepare_draft_pr."""
+    from types import SimpleNamespace
+
+    from orion_api.services.sandbox_service import SandboxService
+    from orion_worker.sandbox import LocalIsolatedSandboxAdapter
+
+    files = {"app.py": "def value():\n    return 1\n"}
+
+    class _RepoSource:
+        def __init__(self) -> None:
+            self.sha = "b" * 40
+            self.repo = SimpleNamespace(
+                id="repo-1",
+                workspace_id="ws-1",
+                full_name="acme/demo",
+                default_branch="main",
+            )
+
+        async def tree(self) -> dict[str, Any]:
+            return {
+                "commit_sha": self.sha,
+                "file_count": len(files),
+                "files": [
+                    {"path": path, "size": len(text), "sha": "1" * 40}
+                    for path, text in files.items()
+                ],
+            }
+
+        async def read_file(self, path: str) -> dict[str, Any]:
+            return {"path": path, "commit_sha": self.sha, "content": files.get(path, "")}
+
+        async def snapshot(self, *, base_dir: str | None = None) -> str:
+            snap = Path(base_dir or tmp_path) / "snap"
+            for path, text in files.items():
+                target = snap / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            return str(snap)
+
+        def context(self) -> dict[str, Any]:
+            return {
+                "repo_id": self.repo.id,
+                "workspace_id": self.repo.workspace_id,
+                "full_name": self.repo.full_name,
+                "default_branch": self.repo.default_branch,
+                "pinned_sha": self.sha,
+                "source_file_count": len(files),
+            }
+
+    registry = ProviderRegistry(include_environment_defaults=False)
+    calls = 0
+
+    class _Provider:
+        name = "mock_model"
+
+        async def complete(self, *, model: str, messages: list[dict[str, Any]], **_kw: Any) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    content="Inspecting the code, applying a fix, and running tests.",
+                    provider="mock_model",
+                    model=model,
+                    tool_calls=[
+                        ToolCall(id="tc-read", name="read_file", arguments={"path": "app.py"}),
+                        ToolCall(
+                            id="tc-write",
+                            name="write_file",
+                            arguments={"path": "app.py", "content": "def value():\n    return 2\n"},
+                        ),
+                        ToolCall(
+                            id="tc-test",
+                            name="terminal_exec",
+                            arguments={"command": "uv run pytest tests/unit/test_app.py -q"},
+                        ),
+                    ],
+                )
+            if calls == 2:
+                return ModelResponse(
+                    content="Preparing the Draft PR.",
+                    provider="mock_model",
+                    model=model,
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-pr",
+                            name="prepare_draft_pr",
+                            arguments={"title": "Fix app", "body": "Fix app regression"},
+                        )
+                    ],
+                )
+            return ModelResponse(
+                content="The isolated regression test confirms the fix works as intended.",
+                provider="mock_model",
+                model=model,
+            )
+
+        def discover_models(self) -> list[str]:
+            return ["mock-v1"]
+
+        async def test_connection(self, model: str | None = None) -> bool:
+            return True
+
+    registry.register(_Provider())  # type: ignore[arg-type]
+    svc = SandboxService(LocalIsolatedSandboxAdapter(tmp_path / "sbx"))
+    runtime = AgentExecutionRuntime(sandbox_service=svc, registry=registry, allow_env_fallback=False)
+    runtime._has_active_provider_keys = lambda: True  # type: ignore[method-assign]
+    runtime._resolve_provider_and_model = lambda *_a: ("mock_model", "mock-v1", [])  # type: ignore[method-assign]
+
+    async def fake_exec(_sandbox_id: str, _command: str, timeout_s: int = 120) -> dict[str, Any]:
+        return {
+            "exit_code": exit_code,
+            "stdout": "1 passed" if exit_code == 0 else "",
+            "stderr": "" if exit_code == 0 else "ImportError: cannot import name 'mlkem'",
+        }
+
+    svc.exec_command = fake_exec  # type: ignore[method-assign]
+
+    result = await runtime.run_turn(
+        session_id=f"sess-uv-pr-{exit_code}",
+        user_prompt="Fix the bug in app.py and prepare a Draft PR.",
+        model="mock-v1",
+        mode="interactive",
+        repository_source=_RepoSource(),
+        agent_permissions={
+            "allow_file_modification": True,
+            "allow_chat_security_fixes": True,
+            "allow_chat_draft_prs": True,
+        },
+    )
+    verification = result.verification or {}
+    assert verification.get("tests_status") == ("passed" if exit_code == 0 else "failed")
+    pr_call = next(c for c in result.tool_calls if c.get("tool") == "prepare_draft_pr")
+    if expect_proposal:
+        assert pr_call["status"] == "ok"
+        assert verification.get("draft_pr_proposal", {}).get("status") == "pending_approval"
+        assert verification["draft_pr_proposal"]["tests_status"] == "passed"
+    else:
+        assert pr_call["status"] == "blocked"
+        assert pr_call["error"] == "TestsFailed"
+        assert "draft_pr_proposal" not in verification
+        assert "draft_pr_payload_encrypted" not in verification
+        assert "did not pass" in result.content
+        assert "works as intended" not in result.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code,expect_proposal", [(4, False), (0, True)])
+async def test_auto_draft_pr_proposal_requires_passing_tests(
+    tmp_path: Path, exit_code: int, expect_proposal: bool
+) -> None:
+    """Auto-proposal must not be built after a failed test run (or without passing tests)."""
+    from types import SimpleNamespace
+
+    from orion_api.services.sandbox_service import SandboxService
+    from orion_worker.sandbox import LocalIsolatedSandboxAdapter
+
+    files = {"app.py": "def value():\n    return 1\n"}
+
+    class _RepoSource:
+        def __init__(self) -> None:
+            self.sha = "b" * 40
+            self.repo = SimpleNamespace(
+                id="repo-1",
+                workspace_id="ws-1",
+                full_name="acme/demo",
+                default_branch="main",
+            )
+
+        async def tree(self) -> dict[str, Any]:
+            return {
+                "commit_sha": self.sha,
+                "file_count": len(files),
+                "files": [
+                    {"path": path, "size": len(text), "sha": "1" * 40}
+                    for path, text in files.items()
+                ],
+            }
+
+        async def read_file(self, path: str) -> dict[str, Any]:
+            return {"path": path, "commit_sha": self.sha, "content": files.get(path, "")}
+
+        async def snapshot(self, *, base_dir: str | None = None) -> str:
+            snap = Path(base_dir or tmp_path) / "snap"
+            for path, text in files.items():
+                target = snap / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            return str(snap)
+
+        def context(self) -> dict[str, Any]:
+            return {
+                "repo_id": self.repo.id,
+                "workspace_id": self.repo.workspace_id,
+                "full_name": self.repo.full_name,
+                "default_branch": self.repo.default_branch,
+                "pinned_sha": self.sha,
+                "source_file_count": len(files),
+            }
+
+    registry = ProviderRegistry(include_environment_defaults=False)
+    calls = 0
+
+    class _Provider:
+        name = "mock_model"
+
+        async def complete(self, *, model: str, messages: list[dict[str, Any]], **_kw: Any) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ModelResponse(
+                    content="Applying a fix and running tests.",
+                    provider="mock_model",
+                    model=model,
+                    tool_calls=[
+                        ToolCall(
+                            id="tc-write",
+                            name="write_file",
+                            arguments={"path": "app.py", "content": "def value():\n    return 2\n"},
+                        ),
+                        ToolCall(
+                            id="tc-test",
+                            name="terminal_exec",
+                            arguments={"command": "pytest tests/unit/test_app.py -q"},
+                        ),
+                    ],
+                )
+            return ModelResponse(
+                content="Ran the targeted tests; see the recorded result.",
+                provider="mock_model",
+                model=model,
+            )
+
+        def discover_models(self) -> list[str]:
+            return ["mock-v1"]
+
+        async def test_connection(self, model: str | None = None) -> bool:
+            return True
+
+    registry.register(_Provider())  # type: ignore[arg-type]
+    svc = SandboxService(LocalIsolatedSandboxAdapter(tmp_path / "sbx"))
+    runtime = AgentExecutionRuntime(sandbox_service=svc, registry=registry, allow_env_fallback=False)
+    runtime._has_active_provider_keys = lambda: True  # type: ignore[method-assign]
+    runtime._resolve_provider_and_model = lambda *_a: ("mock_model", "mock-v1", [])  # type: ignore[method-assign]
+
+    async def fake_exec(_sandbox_id: str, _command: str, timeout_s: int = 60) -> dict[str, Any]:
+        return {"exit_code": exit_code, "stdout": "1 passed" if exit_code == 0 else "ImportError", "stderr": ""}
+
+    svc.exec_command = fake_exec  # type: ignore[method-assign]
+
+    result = await runtime.run_turn(
+        session_id=f"sess-auto-pr-{exit_code}",
+        user_prompt="Fix the bug in app.py and prepare a Draft PR.",
+        model="mock-v1",
+        mode="interactive",
+        repository_source=_RepoSource(),
+        agent_permissions={
+            "allow_file_modification": True,
+            "allow_chat_security_fixes": True,
+            "allow_chat_draft_prs": True,
+        },
+    )
+    verification = result.verification or {}
+    assert verification.get("tests_status") == ("passed" if exit_code == 0 else "failed")
+    if expect_proposal:
+        assert verification.get("draft_pr_proposal", {}).get("status") == "pending_approval"
+    else:
+        assert "draft_pr_proposal" not in verification
+        assert "draft_pr_payload_encrypted" not in verification
+
+
+def test_failed_test_verification_tracks_latest_result_per_command() -> None:
+    from orion_orchestrator.agent_runtime import _failed_test_verification, _latest_test_verifications
+
+    # Red -> fix -> green on the same test command (even with -s/-v flags) resolves the failure.
+    red_then_green = [
+        {"verification": {"check_name": "pytest tests/unit/test_memory_service.py -q -s", "passed": False, "exit_code": 1}},
+        {"verification": {"check_name": "pytest  tests/unit/test_memory_service.py  -q", "passed": True, "exit_code": 0}},
+    ]
+    assert _failed_test_verification(red_then_green) is False
+    assert _latest_test_verifications(red_then_green) == [red_then_green[1]["verification"]]
+
+    # Running a different passing test file must NOT mask the original failing test file.
+    masked_attempt = [
+        {"verification": {"check_name": "pytest tests/unit/test_memory_service.py -q", "passed": False, "exit_code": 4}},
+        {"verification": {"check_name": "pytest tests/unit/test_classification_fix.py -q", "passed": True, "exit_code": 0}},
+    ]
+    assert _failed_test_verification(masked_attempt) is True
+    assert len(_latest_test_verifications(masked_attempt)) == 2
+
+
+@pytest.mark.asyncio
+async def test_terminal_exec_preserves_stderr_and_exit_code(tmp_path: Path) -> None:
+    from orion_api.services.sandbox_service import SandboxService
+    from orion_worker.sandbox import LocalIsolatedSandboxAdapter
+
+    svc = SandboxService(LocalIsolatedSandboxAdapter(tmp_path / "sbx"))
+    sbx_id = await svc.ensure_session_sandbox("sess-stderr")
+    runtime = AgentExecutionRuntime(sandbox_service=svc)
+
+    async def fake_exec(_sandbox_id: str, _command: str, timeout_s: int = 60) -> dict[str, Any]:
+        return {
+            "exit_code": 4,
+            "stdout": "collecting ...",
+            "stderr": "ImportError: cannot import name 'mlkem'",
+            "duration_ms": 12,
+        }
+
+    svc.exec_command = fake_exec  # type: ignore[method-assign]
+    output, meta = await runtime.execute_tool(
+        sbx_id, "terminal_exec", {"command": "pytest tests/unit/test_memory_service.py -q"}
+    )
+    assert meta["status"] == "failed"
+    assert meta["exit_code"] == 4
+    assert "collecting ..." in output
+    assert "ImportError: cannot import name 'mlkem'" in output
+    assert "(exit code 4)" in output
+
+
+@pytest.mark.asyncio
+async def test_edit_file_updates_large_file_without_full_read_and_guards_errors(tmp_path: Path) -> None:
+    from orion_api.services.sandbox_service import SandboxService
+    from orion_worker.sandbox import LocalIsolatedSandboxAdapter
+
+    svc = SandboxService(LocalIsolatedSandboxAdapter(tmp_path / "sbx"))
+    sbx_id = await svc.ensure_session_sandbox("sess-edit-file")
+    runtime = AgentExecutionRuntime(sandbox_service=svc)
+
+    # Large file (> 30KB, like tests/unit/test_memory_service.py) must be editable in 1 step.
+    large = "".join(f"def test_{i}():\n    assert {i} == {i}\n\n" for i in range(900))
+    assert len(large) > 30_000
+    await svc.write_file(sbx_id, "tests/unit/big_test.py", large)
+
+    out, meta = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {
+            "path": "tests/unit/big_test.py",
+            "old_text": "def test_899():\n    assert 899 == 899",
+            "new_text": "def test_899():\n    assert 899 == 899\n    assert True",
+        },
+    )
+    assert meta["status"] == "ok", out
+    updated = (await svc.read_file(sbx_id, "tests/unit/big_test.py"))["content"]
+    assert "assert True" in updated
+    assert "def test_0():" in updated
+
+    # Missing target fails cleanly.
+    _, meta_miss = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {"path": "tests/unit/big_test.py", "old_text": "does_not_exist()", "new_text": "x()"},
+    )
+    assert meta_miss["status"] == "error"
+    assert meta_miss["error"] == "TargetNotFound"
+
+    # Ambiguous target fails cleanly.
+    _, meta_dup = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {"path": "tests/unit/big_test.py", "old_text": "assert ", "new_text": "pass # "},
+    )
+    assert meta_dup["status"] == "error"
+    assert meta_dup["error"] == "TargetNotUnique"
+
+    # Read-only mode blocks edit_file.
+    _, meta_ro = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {"path": "tests/unit/big_test.py", "old_text": "def test_0():", "new_text": "def test_x():"},
+        execution_mode="read_only",
+    )
+    assert meta_ro["status"] == "blocked"
+    assert meta_ro["error"] == "ExecutionModeProhibited"
+
+
+@pytest.mark.asyncio
+async def test_edit_file_recovers_escaped_and_trailing_space_targets_with_hints(tmp_path: Path) -> None:
+    from orion_api.services.sandbox_service import SandboxService
+    from orion_worker.sandbox import LocalIsolatedSandboxAdapter
+
+    svc = SandboxService(LocalIsolatedSandboxAdapter(tmp_path / "sbx"))
+    sbx_id = await svc.ensure_session_sandbox("sess-edit-recover")
+    runtime = AgentExecutionRuntime(sandbox_service=svc)
+
+    sample = 'def check(s):\n    return ("passed" in s)   \n    # end\n'
+    await svc.write_file(sbx_id, "src/check.py", sample)
+
+    # Trailing whitespace mismatch still matches uniquely.
+    out_ws, meta_ws = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {
+            "path": "src/check.py",
+            "old_text": 'def check(s):\n    return ("passed" in s)',
+            "new_text": 'def check(s):\n    return ("passed" in s) and ("failed" not in s)',
+        },
+    )
+    assert meta_ws["status"] == "ok", out_ws
+    assert 'and ("failed" not in s)' in (await svc.read_file(sbx_id, "src/check.py"))["content"]
+
+    # JSON-escaped single-line \n / \" from a model recovers cleanly.
+    out_esc, meta_esc = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {
+            "path": "src/check.py",
+            "old_text": 'def check(s):\\n    return (\\"passed\\" in s) and (\\"failed\\" not in s)',
+            "new_text": 'def check(s):\\n    return bool(s and \\"passed\\" in s)',
+        },
+    )
+    assert meta_esc["status"] == "ok", out_esc
+    after_esc = (await svc.read_file(sbx_id, "src/check.py"))["content"]
+    assert 'return bool(s and "passed" in s)' in after_esc
+    assert "\\n" not in after_esc
+
+    # True mismatch returns nearest lines + write_file hint for small files.
+    out_miss, meta_miss = await runtime.execute_tool(
+        sbx_id,
+        "edit_file",
+        {
+            "path": "src/check.py",
+            "old_text": "def check(s):\n    return WRONG_LINE",
+            "new_text": "def check(s):\n    return True",
+        },
+    )
+    assert meta_miss["status"] == "error"
+    assert meta_miss["error"] == "TargetNotFound"
+    assert "Nearest match" in out_miss
+    assert "write_file" in out_miss
+
+
+

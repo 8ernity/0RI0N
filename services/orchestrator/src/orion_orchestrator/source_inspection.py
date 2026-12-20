@@ -52,8 +52,39 @@ def file_page(result: dict[str, Any], offset: int = 0, limit: int = 4000) -> dic
     }
 
 
-def source_candidates(paths: list[str], prompt: str, previous: list[str]) -> list[str]:
+def paths_mentioned_in_text(text: str, paths: list[str]) -> list[str]:
+    """Returns repository paths explicitly referenced in text, ordered by first mention.
+
+    Only paths from the live tree can be returned; callers may safely use these
+    to prioritize read-only source inspection for untrusted memory references.
+    """
+    haystack = (text or "").replace("\\", "/")
+    if not haystack.strip():
+        return []
+    matches: list[tuple[int, str]] = []
+    for path in paths:
+        normalized = path.replace("\\", "/")
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9._/-]){re.escape(normalized)}(?![A-Za-z0-9._/-])",
+            re.IGNORECASE,
+        )
+        found = pattern.search(haystack)
+        if found is not None:
+            matches.append((found.start(), path))
+    matches.sort(key=lambda item: (item[0], item[1]))
+    return [path for _, path in matches]
+
+
+def source_candidates(
+    paths: list[str],
+    prompt: str,
+    previous: list[str],
+    *,
+    preferred_paths: list[str] | None = None,
+) -> list[str]:
     terms = set(re.findall(r"[a-z_]{4,}", prompt.lower())) | {"auth", "security", "routes", "main", "server"}
+    preferred_order = list(dict.fromkeys(preferred_paths or []))
+    preferred_rank = {path: index for index, path in enumerate(preferred_order)}
     dep_intent = bool(
         re.search(r"\b(dependenc(?:y|ies)|lockfiles?|package(?:-lock)?|npm|pip|sca|cve|upgrade)\b", prompt, re.I)
     )
@@ -62,7 +93,7 @@ def source_candidates(paths: list[str], prompt: str, previous: list[str]) -> lis
     )
     safe = [p for p in paths if not sensitive_path(p) and not (set(Path(p).parts) & IGNORED)]
 
-    def score(p: str) -> tuple[int, str]:
+    def score(p: str) -> tuple[int, int, str]:
         p_norm = p.replace("\\", "/").lower()
         name = Path(p_norm).name
         value = 20 if Path(p).suffix in CODE_SUFFIXES else 0
@@ -70,6 +101,8 @@ def source_candidates(paths: list[str], prompt: str, previous: list[str]) -> lis
             value += 40
         elif dep_intent and name in {"package-lock.json", "requirements.lock"}:
             value += 14
+        if p in preferred_rank:
+            value += 60
         value += 12 if p in previous else 0
         value += sum(3 for term in terms if term in p_norm)
         if exclude_workflows and ".github/workflows/" in p_norm:
@@ -77,7 +110,7 @@ def source_candidates(paths: list[str], prompt: str, previous: list[str]) -> lis
         if "alembic/versions/" in p_norm or "/migrations/" in p_norm or p_norm.startswith("migrations/"):
             value -= 15
         value -= 25 if "test" in p_norm or p.endswith(".d.ts") else 0
-        return -value, p
+        return -value, preferred_rank.get(p, len(preferred_order)), p
 
     return sorted(safe, key=score)
 
