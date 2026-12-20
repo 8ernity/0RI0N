@@ -68,7 +68,7 @@ def has_positive_verification_evidence(evidence: dict[str, Any] | None) -> bool:
     return bool(
         test_summary
         and any(kw in test_summary for kw in ("passed", "0 failed", "verified cleanly", "checks green"))
-        and "failed" not in test_summary
+        and "failed" not in test_summary.replace("0 failed", "")
         and "error" not in test_summary
     )
 
