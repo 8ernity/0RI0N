@@ -1252,3 +1252,80 @@ class ControlPlaneApproval(Base):
     decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class HistoricalFinding(Base):
+    """Longitudinal registry of bugs, vulnerabilities, CI failures, and rejected fixes."""
+
+    __tablename__ = "historical_findings"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    repo_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    source_task_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("engineering_tasks.id", ondelete="SET NULL"), nullable=True
+    )
+    source_vulnerability_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("vulnerability_findings.id", ondelete="SET NULL"), nullable=True
+    )
+    finding_type: Mapped[str] = mapped_column(String(40), nullable=False, default="bug", index=True)
+    # security_vulnerability | fixed_bug | ci_failure | dependency_vulnerability | repeated_test_failure | rejected_fix
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    branch: Mapped[str] = mapped_column(String(120), nullable=False, default="main")
+    commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    fixed_commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    affected_files_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    severity: Mapped[str] = mapped_column(String(20), nullable=False, default="medium", index=True)
+    classification: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="NEW", index=True
+    )
+    # NEW | RECURRED | STILL_PRESENT | RESOLVED | NEEDS_REVIEW | NOT_REPRODUCED
+    resolution_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reproduction_command: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    geniffy_event_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    last_checked_commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    recurrence_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_by: Mapped[str] = mapped_column(String(255), nullable=False, default="orion")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class RegressionCheck(Base):
+    """Targeted verification run executed against a HistoricalFinding for a specific commit."""
+
+    __tablename__ = "regression_checks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    finding_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("historical_findings.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    commit_sha: Mapped[str | None] = mapped_column(String(40), nullable=True, index=True)
+    branch: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    trigger: Mapped[str] = mapped_column(String(40), nullable=False, default="manual")
+    # manual | github_commit | github_pr | scheduled
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_version: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    check_status: Mapped[str] = mapped_column(String(16), nullable=False, default="NOT_RUN")
+    # PASS | FAIL | NOT_RUN
+    classification: Mapped[str] = mapped_column(String(24), nullable=False, default="NEEDS_REVIEW")
+    # NEW | RECURRED | STILL_PRESENT | RESOLVED | NEEDS_REVIEW | NOT_REPRODUCED
+    explanation: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stdout: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    stderr: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    artifact_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)

@@ -14,6 +14,9 @@ import {
   Terminal,
 } from "lucide-react";
 import { api } from "../../lib/api-client";
+import { AgentControlCenter } from "../../components/control-plane/AgentControlCenter";
+import { SharedMemoryPanel } from "../../components/control-plane/SharedMemoryPanel";
+import { RegressionIntelligencePanel } from "../../components/control-plane/RegressionIntelligencePanel";
 import { getStoredActiveRepoId, pickPreferredRepoId, setStoredActiveRepoId } from "../../lib/active-repo";
 import {
   ApprovalRequest,
@@ -26,18 +29,30 @@ import {
   TaskSummary,
 } from "../../types/contracts";
 
-function resolveTab(raw: string | null): "tasks" | "approvals" | "policies" | "evidence" {
+type MissionTab =
+  | "tasks"
+  | "approvals"
+  | "policies"
+  | "evidence"
+  | "tribunal"
+  | "memory"
+  | "regressions";
+
+function resolveTab(raw: string | null): MissionTab {
   if (!raw) return "tasks";
   const r = raw.toLowerCase();
   if (r === "prs" || r === "pr" || r === "approvals") return "approvals";
   if (r === "policy" || r === "policies" || r === "security") return "policies";
   if (r === "evidence" || r === "logs") return "evidence";
+  if (r === "tribunal" || r === "agents" || r === "control-plane") return "tribunal";
+  if (r === "memory" || r === "geniffy") return "memory";
+  if (r === "regressions" || r === "regression" || r === "history") return "regressions";
   return "tasks";
 }
 
 function MissionControlContent() {
   const searchParams = useSearchParams();
-  const [activeTab, setActiveTab] = useState<"tasks" | "approvals" | "policies" | "evidence">(
+  const [activeTab, setActiveTab] = useState<MissionTab>(
     resolveTab(searchParams.get("tab"))
   );
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -290,11 +305,14 @@ function MissionControlContent() {
       />
 
       <div
-        className="flex gap-1 border-b px-6"
+        className="flex flex-wrap gap-1 border-b px-6"
         style={{ backgroundColor: "var(--orion-surface)", borderColor: "var(--orion-border)" }}
       >
         {[
           { id: "tasks", label: `Tasks Board (${tasks.length})` },
+          { id: "tribunal", label: "Agent Tribunal" },
+          { id: "memory", label: "Shared Memory" },
+          { id: "regressions", label: "Regression Intelligence" },
           { id: "approvals", label: `Approval Queue (${approvals.length})` },
           { id: "policies", label: "Policy Guardrails" },
           { id: "evidence", label: "Verification Evidence" },
@@ -822,6 +840,13 @@ function MissionControlContent() {
             )}
           </div>
         )}
+        {activeTab === "tribunal" && (
+          <div className="h-[calc(100vh-140px)] rounded-xl border overflow-hidden" style={{ borderColor: "var(--orion-border)" }}>
+            <AgentControlCenter />
+          </div>
+        )}
+        {activeTab === "memory" && <SharedMemoryPanel />}
+        {activeTab === "regressions" && <RegressionIntelligencePanel />}
       </div>
     </div>
   );

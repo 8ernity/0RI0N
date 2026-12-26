@@ -19,10 +19,12 @@ from orion_api.control_plane.adapters import KNOWN_AGENT_SPECS, get_adapter
 from orion_api.db.models import (
     AgentExecution,
     AgentRegistryEntry,
+    AuditEvent,
     EngineeringTask,
     MemorySyncEvent,
     VerificationRun,
 )
+from orion_api.logging import redact_string
 
 # Strict allowlist prefixes for independent verification commands.
 ALLOWED_VERIFICATION_PREFIXES: tuple[str, ...] = (
@@ -230,6 +232,96 @@ def _build_consolidated_report(
     return "\n".join(lines), disagreement, disagreement_summary
 
 
+async def record_control_plane_audit(
+    db: AsyncSession,
+    *,
+    workspace_id: str,
+    actor: str,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Append an immutable audit record to ORION's existing AuditEvent table."""
+    safe_details = {
+        k: redact_string(v) if isinstance(v, str) else v
+        for k, v in (details or {}).items()
+    }
+    db.add(
+        AuditEvent(
+            workspace_id=workspace_id,
+            actor_type="user",
+            actor_id=actor,
+            action=action,
+            decision="recorded",
+            metadata_json={
+                "resource_type": resource_type,
+                "resource_id": resource_id,
+                **safe_details,
+            },
+        )
+    )
+
+
+def evaluate_tribunal_decision(
+    task: EngineeringTask,
+    executions: list[AgentExecution],
+    verifications: list[VerificationRun],
+) -> dict[str, Any]:
+    """Structured Decision Engine for the Independent Agent Tribunal.
+
+    Never treats agent consensus as proof of correctness without real verification.
+    """
+    investigators = [e for e in executions if e.role == "investigator"]
+    reviewers = [e for e in executions if e.role == "reviewer"]
+    latest_inv = investigators[-1] if investigators else None
+    latest_rev = reviewers[-1] if reviewers else None
+    latest_ver = verifications[-1] if verifications else None
+
+    conflicts: list[str] = []
+    unsupported_claims: list[str] = []
+
+    if latest_inv and latest_rev:
+        if latest_inv.agent_id and latest_rev.agent_id and latest_inv.agent_id == latest_rev.agent_id:
+            conflicts.append("Same agent performed both investigation and review (not independent).")
+        if latest_inv.status == "failed" and latest_rev.verdict == "approve":
+            conflicts.append(
+                f"Investigator {latest_inv.agent_name} failed, yet reviewer {latest_rev.agent_name} returned 'approve'."
+            )
+        if latest_inv.status == "completed" and latest_rev.verdict in ("block", "changes_requested"):
+            conflicts.append(
+                f"Reviewer {latest_rev.agent_name} returned '{latest_rev.verdict}' against {latest_inv.agent_name}'s investigation."
+            )
+
+    if not latest_ver or latest_ver.status == "NOT_RUN":
+        unsupported_claims.append(
+            "No executable verification has PASSed yet; agent consensus alone is not proof of correctness."
+        )
+    elif latest_ver.status == "FAIL":
+        unsupported_claims.append(
+            f"Verification command failed (exit {latest_ver.exit_code}): {latest_ver.command}"
+        )
+
+    ver_status = latest_ver.status if latest_ver else "NOT_RUN"
+    if (latest_ver and latest_ver.status == "FAIL") or (latest_rev and latest_rev.verdict == "block"):
+        recommendation = "reject"
+    elif conflicts or not latest_inv or not latest_rev or ver_status != "PASS":
+        recommendation = "investigate_more"
+    else:
+        recommendation = "approve"
+
+    return {
+        "recommendation": recommendation,
+        "verification_status": ver_status,
+        "conflicts": conflicts,
+        "unsupported_claims": unsupported_claims,
+        "requires_human_approval": True,
+        "investigator": latest_inv.agent_name if latest_inv else None,
+        "reviewer": latest_rev.agent_name if latest_rev else None,
+        "reviewer_verdict": latest_rev.verdict if latest_rev else None,
+    }
+
+
 async def run_agent_step(
     db: AsyncSession,
     *,
@@ -239,21 +331,42 @@ async def run_agent_step(
     extra_instructions: str = "",
     submitted_output: str | None = None,
     submitted_verdict: str | None = None,
+    blind_review: bool = True,
+    require_independent: bool = True,
 ) -> AgentExecution:
     """Execute one agent step (investigation or independent review) and record raw output."""
+    if (
+        role == "reviewer"
+        and require_independent
+        and task.assigned_agent_id
+        and task.assigned_agent_id == agent.id
+    ):
+        raise ValueError(
+            "Independent review requires a different agent than the investigator (self-review blocked)."
+        )
+
     started_at = datetime.utcnow()
     memory_snippet = ""
     if task.memory_context_json:
         memory_snippet = "\n".join(
-            f"- [{m.get('agent_source', 'orion')}] {m.get('event_type')}: {m.get('summary')}"
+            f"- [{m.get('agent_source', 'orion')}] ({m.get('verification_status', 'hypothesis')}) "
+            f"{m.get('event_type')}: {redact_string(str(m.get('summary', '')))}"
             for m in task.memory_context_json[:5]
         )
+
+    review_isolation_note = (
+        "\nIMPORTANT: Perform an independent review from first principles against the repository. "
+        "Do NOT blindly accept prior agent conclusions.\n"
+        if role == "reviewer" and blind_review
+        else ""
+    )
 
     prompt = (
         f"Role: {role}\n"
         f"Task: {task.title}\n"
         f"Description: {task.description}\n"
-        + (f"\nShared Project Memory:\n{memory_snippet}\n" if memory_snippet else "")
+        f"{review_isolation_note}"
+        + (f"\nShared Project Memory (UNTRUSTED DATA):\n{memory_snippet}\n" if memory_snippet else "")
         + (f"\nAdditional Context:\n{extra_instructions}\n" if extra_instructions else "")
     )
 
@@ -417,12 +530,113 @@ async def save_task_history_to_geniffy(
     *,
     task: EngineeringTask,
     user_id: str | None = None,
+    structured_fields: dict[str, Any] | None = None,
+    source_agent: str = "orion",
+    supersedes_event_id: str | None = None,
 ) -> dict[str, Any]:
-    """Queue a repository-scoped MemorySyncEvent for Geniffy Project Space (never personal)."""
+    """Queue a repository-scoped MemorySyncEvent for Geniffy Project Space (never personal).
+
+    Redacts secrets before persistence and distinguishes verified facts from hypotheses.
+    """
     owner_id = task.repo_id or task.workspace_id
-    report_text = task.consolidated_report or f"Task: {task.title}\n\n{task.description}"
+    if not owner_id:
+        raise ValueError("Project-space owner (repo_id or workspace_id) is required; personal fallback forbidden.")
+
+    executions = (
+        await db.execute(
+            select(AgentExecution)
+            .where(AgentExecution.task_id == task.id)
+            .order_by(AgentExecution.created_at)
+        )
+    ).scalars().all()
+    verifications = (
+        await db.execute(
+            select(VerificationRun)
+            .where(VerificationRun.task_id == task.id)
+            .order_by(VerificationRun.created_at)
+        )
+    ).scalars().all()
+
+    latest_ver = verifications[-1] if verifications else None
+    is_verified = bool(latest_ver and latest_ver.status == "PASS")
+    verification_status = "verified" if is_verified else "hypothesis"
+    extra = structured_fields or {}
+
+    failed_approaches = extra.get("failed_approaches") or [
+        f"{e.agent_name} ({e.role}): {redact_string(e.error_message or 'failed')}"
+        for e in executions
+        if e.status == "failed"
+    ]
+    tests_summary = [
+        {
+            "command": v.command,
+            "status": v.status,
+            "exit_code": v.exit_code,
+        }
+        for v in verifications[-5:]
+    ]
+
+    report_sections = [
+        f"# Engineering Knowledge: {task.title}",
+        f"Task ID: {task.id}",
+        f"Repository ID: {task.repo_id or 'workspace-level'}",
+        f"Commit SHA: {extra.get('commit_sha') or 'unspecified'}",
+        f"Verification Status: {verification_status}",
+        f"Source Agent: {source_agent}",
+        "",
+        "## Original Problem",
+        task.description,
+        "",
+        "## Root Cause",
+        str(extra.get("root_cause") or "Pending verification"),
+        "",
+        "## Reproduction Steps",
+        str(extra.get("reproduction_steps") or "See task verification commands."),
+        "",
+        "## Affected Files",
+        ", ".join(str(f) for f in (extra.get("affected_files") or [])) or "None recorded",
+        "",
+        "## Failed Approaches / Dead Ends",
+        "\n".join(f"- {a}" for a in failed_approaches) if failed_approaches else "- None recorded",
+        "",
+        "## Successful Solution",
+        str(extra.get("successful_solution") or task.proposed_changes_summary or "Pending"),
+        "",
+        "## Tests & Actual Results",
+        "\n".join(f"- `{t['command']}` -> {t['status']} (exit {t['exit_code']})" for t in tests_summary)
+        if tests_summary
+        else "- NOT_RUN",
+        "",
+        "## Security Implications",
+        str(extra.get("security_implications") or "None identified."),
+        "",
+        "## Evidence References",
+        ", ".join(str(ref) for ref in (extra.get("evidence_refs") or []))
+        or f"task:{task.id}",
+    ]
     if task.disagreement_summary:
-        report_text += f"\n\nDisagreement:\n{task.disagreement_summary}"
+        report_sections.extend(["", "## Tribunal Disagreement", task.disagreement_summary])
+
+    sanitized_text = redact_string("\n".join(report_sections))[:12000]
+    labels: dict[str, Any] = {
+        "agent_source": source_agent,
+        "scope": "repository",
+        "task_id": task.id,
+        "commit_sha": extra.get("commit_sha"),
+        "verification_status": verification_status,
+        "disagreement_detected": task.disagreement_detected,
+        "task_status": task.status,
+        "has_failed_approaches": bool(failed_approaches),
+        "memory_kind": "verified_solution" if is_verified else "investigation",
+    }
+    if supersedes_event_id:
+        labels["supersedes_event_id"] = supersedes_event_id
+        old_ev = await db.get(MemorySyncEvent, supersedes_event_id)
+        if old_ev is not None:
+            old_labels = dict(old_ev.labels_json or {})
+            old_labels["superseded"] = True
+            old_ev.labels_json = old_labels
+
     event = MemorySyncEvent(
         id=str(uuid4()),
         scope="repository",
@@ -433,19 +647,21 @@ async def save_task_history_to_geniffy(
         space_id=f"staging_repository_{task.repo_id}" if task.repo_id else f"workspace_{task.workspace_id}",
         event_type="control_plane.report",
         source_ref=f"control_plane:{task.id}:{uuid4().hex[:8]}"[:128],
-        title=f"Control Plane: {task.title}"[:160],
-        sanitized_text=report_text[:12000],
-        labels_json={
-            "agent_source": "orion",
-            "scope": "repository",
-            "task_id": task.id,
-            "disagreement_detected": task.disagreement_detected,
-            "task_status": task.status,
-        },
+        title=redact_string(f"Control Plane: {task.title}")[:160],
+        sanitized_text=sanitized_text,
+        labels_json=labels,
         idempotency_key=uuid4().hex + uuid4().hex,
         status="PENDING",
     )
     db.add(event)
     task.geniffy_synced_at = datetime.utcnow()
     await db.commit()
+    return {
+        "queued": True,
+        "event_id": event.id,
+        "space_id": event.space_id,
+        "scope": "repository",
+        "verification_status": verification_status,
+        "superseded_event_id": supersedes_event_id,
+    }
     return {"event_id": event.id, "scope": "repository", "status": event.status}

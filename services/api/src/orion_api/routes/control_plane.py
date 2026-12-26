@@ -12,7 +12,13 @@ from orion_api.auth.dependencies import (
     get_user_workspace_ids,
     verify_workspace_access,
 )
+from orion_api.control_plane.regression import (
+    run_regression_check,
+    trigger_regression_rechecks_for_commit,
+)
 from orion_api.control_plane.service import (
+    evaluate_tribunal_decision,
+    record_control_plane_audit,
     retrieve_project_memory_context,
     run_agent_step,
     run_independent_verification,
@@ -25,6 +31,10 @@ from orion_api.db.models import (
     AgentRegistryEntry,
     ControlPlaneApproval,
     EngineeringTask,
+    HistoricalFinding,
+    MemoryConfiguration,
+    MemorySyncEvent,
+    RegressionCheck,
     User,
     VerificationRun,
 )
@@ -348,12 +358,14 @@ async def get_task_detail(
             .order_by(desc(ControlPlaneApproval.created_at))
         )
     ).scalars().all()
+    decision = evaluate_tribunal_decision(task, list(executions), list(reversed(list(verifications))))
 
     return {
         "task": _task_out(task),
         "executions": [_execution_out(e) for e in executions],
         "verifications": [_verification_out(v) for v in verifications],
         "approvals": [_approval_out(a) for a in approvals],
+        "decision": decision,
     }
 
 
@@ -402,15 +414,31 @@ async def run_review(
     if not agent or agent.workspace_id != task.workspace_id:
         raise HTTPException(status_code=404, detail="Reviewer agent not found in workspace")
 
-    execution = await run_agent_step(
+    try:
+        execution = await run_agent_step(
+            db,
+            task=task,
+            agent=agent,
+            role="reviewer",
+            extra_instructions=body.extra_instructions,
+            submitted_output=body.submitted_output,
+            submitted_verdict=body.submitted_verdict,
+            blind_review=True,
+            require_independent=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    await record_control_plane_audit(
         db,
-        task=task,
-        agent=agent,
-        role="reviewer",
-        extra_instructions=body.extra_instructions,
-        submitted_output=body.submitted_output,
-        submitted_verdict=body.submitted_verdict,
+        workspace_id=task.workspace_id,
+        actor=current_user.email or current_user.display_name,
+        action="control_plane.review",
+        resource_type="engineering_task",
+        resource_id=task.id,
+        details={"agent": agent.name, "verdict": execution.verdict or ""},
     )
+    await db.commit()
     await db.refresh(task)
     return {"task": _task_out(task), "execution": _execution_out(execution)}
 
@@ -604,3 +632,289 @@ async def get_timeline(
         )
     events.sort(key=lambda item: item.get("timestamp") or "", reverse=True)
     return {"workspace_id": ws_id, "events": events[:40]}
+
+
+# ---------------------------------------------------------------------------
+# Shared Engineering Memory Summary (Geniffy Project Space Only)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/memory/summary")
+async def get_shared_memory_summary(
+    workspace_id: str | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Return repository-scoped Geniffy memory status, investigations, failures, and solutions."""
+    ws_id = await _resolve_workspace(workspace_id, current_user, db)
+    configs = (
+        await db.execute(
+            select(MemoryConfiguration)
+            .where(
+                MemoryConfiguration.scope == "repository",
+                MemoryConfiguration.workspace_id == ws_id,
+            )
+            .limit(10)
+        )
+    ).scalars().all()
+    events = (
+        await db.execute(
+            select(MemorySyncEvent)
+            .where(
+                MemorySyncEvent.scope == "repository",
+                MemorySyncEvent.workspace_id == ws_id,
+            )
+            .order_by(desc(MemorySyncEvent.created_at))
+            .limit(40)
+        )
+    ).scalars().all()
+
+    investigations: list[dict[str, Any]] = []
+    failed_approaches: list[dict[str, Any]] = []
+    verified_solutions: list[dict[str, Any]] = []
+
+    for ev in events:
+        labels = ev.labels_json if isinstance(ev.labels_json, dict) else {}
+        item = {
+            "id": ev.id,
+            "title": ev.title,
+            "event_type": ev.event_type,
+            "repo_id": ev.repo_id,
+            "space_id": ev.space_id,
+            "status": ev.status,
+            "agent_source": labels.get("agent_source", "orion"),
+            "verification_status": labels.get("verification_status", "hypothesis"),
+            "superseded": bool(labels.get("superseded", False)),
+            "summary": (ev.sanitized_text or "")[:300],
+            "created_at": ev.created_at.isoformat() if ev.created_at else None,
+        }
+        if labels.get("memory_kind") == "verified_solution" or item["verification_status"] == "verified":
+            verified_solutions.append(item)
+        else:
+            investigations.append(item)
+        if labels.get("has_failed_approaches"):
+            failed_approaches.append(item)
+
+    return {
+        "workspace_id": ws_id,
+        "scope_enforced": "repository",
+        "personal_memory_fallback": False,
+        "connected_spaces": [
+            {
+                "space_id": c.space_id,
+                "repo_id": c.repo_id,
+                "enabled": bool(c.enabled),
+            }
+            for c in configs
+        ],
+        "counts": {
+            "total": len(events),
+            "investigations": len(investigations),
+            "failed_approaches": len(failed_approaches),
+            "verified_solutions": len(verified_solutions),
+        },
+        "investigations": investigations[:20],
+        "failed_approaches": failed_approaches[:20],
+        "verified_solutions": verified_solutions[:20],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Longitudinal Regression Intelligence Endpoints
+# ---------------------------------------------------------------------------
+
+
+class CreateHistoricalFindingRequest(BaseModel):
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    source_task_id: str | None = None
+    finding_type: str = Field(default="fixed_bug", max_length=40)
+    title: str = Field(..., min_length=2, max_length=255)
+    description: str = Field(default="")
+    branch: str = Field(default="main", max_length=120)
+    commit_sha: str | None = Field(default=None, max_length=40)
+    fixed_commit_sha: str | None = Field(default=None, max_length=40)
+    affected_files: list[str] = Field(default_factory=list)
+    severity: str = Field(default="medium", max_length=20)
+    classification: str = Field(default="RESOLVED", max_length=24)
+    resolution_summary: str | None = None
+    reproduction_command: str | None = None
+
+
+class RecheckFindingRequest(BaseModel):
+    command: str | None = None
+    commit_sha: str | None = None
+    branch: str | None = None
+
+
+class CommitTriggerRequest(BaseModel):
+    workspace_id: str | None = None
+    repo_id: str | None = None
+    commit_sha: str = Field(..., min_length=4, max_length=40)
+    branch: str = Field(default="main", max_length=120)
+    changed_files: list[str] = Field(default_factory=list)
+    trigger: str = Field(default="github_commit", max_length=40)
+
+
+def _finding_out(row: HistoricalFinding) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "workspace_id": row.workspace_id,
+        "repo_id": row.repo_id,
+        "source_task_id": row.source_task_id,
+        "finding_type": row.finding_type,
+        "title": row.title,
+        "description": row.description,
+        "branch": row.branch,
+        "commit_sha": row.commit_sha,
+        "fixed_commit_sha": row.fixed_commit_sha,
+        "affected_files": row.affected_files_json or [],
+        "severity": row.severity,
+        "classification": row.classification,
+        "resolution_summary": row.resolution_summary,
+        "reproduction_command": row.reproduction_command,
+        "evidence_ref": row.evidence_ref,
+        "last_checked_commit_sha": row.last_checked_commit_sha,
+        "last_checked_at": row.last_checked_at.isoformat() if row.last_checked_at else None,
+        "recurrence_count": int(row.recurrence_count or 0),
+        "created_by": row.created_by,
+        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+    }
+
+
+def _check_out(row: RegressionCheck) -> dict[str, Any]:
+    return {
+        "id": row.id,
+        "finding_id": row.finding_id,
+        "commit_sha": row.commit_sha,
+        "branch": row.branch,
+        "trigger": row.trigger,
+        "command": row.command,
+        "tool_version": row.tool_version,
+        "check_status": row.check_status,
+        "classification": row.classification,
+        "explanation": row.explanation,
+        "exit_code": row.exit_code,
+        "stdout": row.stdout,
+        "stderr": row.stderr,
+        "duration_ms": row.duration_ms,
+        "artifact_ref": row.artifact_ref,
+        "executed_at": row.executed_at.isoformat() if row.executed_at else None,
+    }
+
+
+@router.get("/regressions")
+async def list_regressions(
+    workspace_id: str | None = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ws_id = await _resolve_workspace(workspace_id, current_user, db)
+    findings = (
+        await db.execute(
+            select(HistoricalFinding)
+            .where(HistoricalFinding.workspace_id == ws_id)
+            .order_by(desc(HistoricalFinding.updated_at))
+            .limit(50)
+        )
+    ).scalars().all()
+    checks = (
+        await db.execute(
+            select(RegressionCheck)
+            .where(RegressionCheck.workspace_id == ws_id)
+            .order_by(desc(RegressionCheck.created_at))
+            .limit(40)
+        )
+    ).scalars().all()
+    return {
+        "workspace_id": ws_id,
+        "findings": [_finding_out(f) for f in findings],
+        "checks": [_check_out(c) for c in checks],
+    }
+
+
+@router.post("/regressions", status_code=status.HTTP_201_CREATED)
+async def create_historical_finding(
+    body: CreateHistoricalFindingRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ws_id = await _resolve_workspace(body.workspace_id, current_user, db)
+    await verify_workspace_access(ws_id, current_user, db, min_role=UserRole.MAINTAINER)
+
+    finding = HistoricalFinding(
+        id=str(uuid4()),
+        workspace_id=ws_id,
+        repo_id=body.repo_id,
+        source_task_id=body.source_task_id,
+        finding_type=body.finding_type,
+        title=body.title.strip(),
+        description=body.description.strip(),
+        branch=body.branch,
+        commit_sha=body.commit_sha,
+        fixed_commit_sha=body.fixed_commit_sha,
+        affected_files_json=body.affected_files,
+        severity=body.severity,
+        classification=body.classification.upper(),
+        resolution_summary=body.resolution_summary,
+        reproduction_command=body.reproduction_command,
+        created_by=current_user.email or current_user.display_name,
+    )
+    db.add(finding)
+    await record_control_plane_audit(
+        db,
+        workspace_id=ws_id,
+        actor=current_user.email or current_user.display_name,
+        action="regression.finding_registered",
+        resource_type="historical_finding",
+        resource_id=finding.id,
+        details={"title": finding.title, "finding_type": finding.finding_type},
+    )
+    await db.commit()
+    await db.refresh(finding)
+    return _finding_out(finding)
+
+
+@router.post("/regressions/{finding_id}/recheck")
+async def recheck_historical_finding(
+    finding_id: str,
+    body: RecheckFindingRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    finding = await db.get(HistoricalFinding, finding_id)
+    if not finding:
+        raise HTTPException(status_code=404, detail="Historical finding not found")
+    await verify_workspace_access(finding.workspace_id, current_user, db, min_role=UserRole.MAINTAINER)
+
+    check = await run_regression_check(
+        db,
+        finding=finding,
+        command=body.command,
+        commit_sha=body.commit_sha,
+        branch=body.branch,
+        trigger="manual",
+    )
+    await db.refresh(finding)
+    return {"finding": _finding_out(finding), "check": _check_out(check)}
+
+
+@router.post("/regressions/commit-trigger")
+async def trigger_regressions_on_commit(
+    body: CommitTriggerRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    ws_id = await _resolve_workspace(body.workspace_id, current_user, db)
+    await verify_workspace_access(ws_id, current_user, db, min_role=UserRole.MAINTAINER)
+
+    results = await trigger_regression_rechecks_for_commit(
+        db,
+        workspace_id=ws_id,
+        repo_id=body.repo_id,
+        commit_sha=body.commit_sha,
+        branch=body.branch,
+        changed_files=body.changed_files,
+        trigger=body.trigger,
+    )
+    return {"workspace_id": ws_id, "commit_sha": body.commit_sha, "rechecks": results}

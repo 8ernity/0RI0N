@@ -274,6 +274,14 @@ export function AgentControlCenter() {
   const selectedTask = tasks.find((t) => t.id === selectedTaskId) || null;
   const latestInv = [...executions].reverse().find((e) => e.role === "investigator");
   const latestRev = [...executions].reverse().find((e) => e.role === "reviewer");
+  const effectiveInvestigatorId =
+    investigatorId || (agents.find((a) => a.verified) || agents[0])?.id || "";
+  const effectiveReviewerId =
+    reviewerId ||
+    agents.filter((a) => a.verified)[1]?.id ||
+    agents[1]?.id ||
+    agents[0]?.id ||
+    "";
 
   const runAction = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
@@ -328,24 +336,34 @@ export function AgentControlCenter() {
   };
 
   const handleInvestigate = () => {
-    if (!selectedTask || !investigatorId) return;
+    if (!selectedTask || !effectiveInvestigatorId) {
+      setMessage({ ok: false, text: "Select a task and investigator agent first." });
+      return;
+    }
+    const agentName = agents.find((a) => a.id === effectiveInvestigatorId)?.name || "agent";
     void runAction("investigate", async () => {
+      setMessage({ ok: true, text: `Running investigation with ${agentName}...` });
       await cpFetch(`/tasks/${selectedTask.id}/investigate`, {
         method: "POST",
-        body: JSON.stringify({ agent_id: investigatorId }),
+        body: JSON.stringify({ agent_id: effectiveInvestigatorId }),
       });
-      setMessage({ ok: true, text: "Investigation recorded." });
+      setMessage({ ok: true, text: `Investigation completed (${agentName}).` });
     });
   };
 
   const handleReview = () => {
-    if (!selectedTask || !reviewerId) return;
+    if (!selectedTask || !effectiveReviewerId) {
+      setMessage({ ok: false, text: "Select a task and reviewer agent first." });
+      return;
+    }
+    const agentName = agents.find((a) => a.id === effectiveReviewerId)?.name || "agent";
     void runAction("review", async () => {
+      setMessage({ ok: true, text: `Running independent review with ${agentName}...` });
       await cpFetch(`/tasks/${selectedTask.id}/review`, {
         method: "POST",
-        body: JSON.stringify({ agent_id: reviewerId }),
+        body: JSON.stringify({ agent_id: effectiveReviewerId }),
       });
-      setMessage({ ok: true, text: "Independent review completed and compared." });
+      setMessage({ ok: true, text: `Independent review completed and compared (${agentName}).` });
     });
   };
 
@@ -667,10 +685,15 @@ export function AgentControlCenter() {
                         type="button"
                         onClick={handleInvestigate}
                         disabled={busy !== null}
-                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         style={{ borderColor: "var(--orion-border)" }}
                       >
-                        <Play className="h-3 w-3" /> Run
+                        {busy === "investigate" ? (
+                          <RefreshCw className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Play className="h-3 w-3" />
+                        )}{" "}
+                        {busy === "investigate" ? "Running..." : "Run"}
                       </button>
                     </div>
                   </div>
@@ -695,10 +718,15 @@ export function AgentControlCenter() {
                         type="button"
                         onClick={handleReview}
                         disabled={busy !== null}
-                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                         style={{ borderColor: "var(--orion-border)" }}
                       >
-                        <ShieldAlert className="h-3 w-3" /> Review
+                        {busy === "review" ? (
+                          <RefreshCw className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <ShieldAlert className="h-3 w-3" />
+                        )}{" "}
+                        {busy === "review" ? "Reviewing..." : "Review"}
                       </button>
                     </div>
                   </div>
