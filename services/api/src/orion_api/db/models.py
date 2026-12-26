@@ -1112,3 +1112,143 @@ class ChatSchedule(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
+
+
+class AgentRegistryEntry(Base):
+    """Registered AI coding agent in ORION's Multi-Agent Engineering Control Plane."""
+
+    __tablename__ = "agent_registry"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    agent_type: Mapped[str] = mapped_column(String(40), nullable=False, index=True)
+    adapter_kind: Mapped[str] = mapped_column(String(40), nullable=False, default="cli_exec")
+    command_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    capabilities_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    connection_status: Mapped[str] = mapped_column(
+        String(40), nullable=False, default="available_unverified", index=True
+    )
+    verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    availability: Mapped[str] = mapped_column(String(40), nullable=False, default="unknown")
+    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "agent_type", "name", name="uq_agent_registry_ws_type_name"),
+    )
+
+
+class EngineeringTask(Base):
+    """Multi-agent engineering task coordinated by the ORION Control Plane."""
+
+    __tablename__ = "engineering_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    repo_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("repositories.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    assigned_agent_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_registry.id", ondelete="SET NULL"), nullable=True
+    )
+    reviewer_agent_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_registry.id", ondelete="SET NULL"), nullable=True
+    )
+    memory_context_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSON, default=list, nullable=False
+    )
+    proposed_changes_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    consolidated_report: Mapped[str | None] = mapped_column(Text, nullable=True)
+    disagreement_detected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    disagreement_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    geniffy_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_by: Mapped[str] = mapped_column(String(255), nullable=False, default="developer")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class AgentExecution(Base):
+    """Per-agent execution log preserving raw output, identity, and verdict."""
+
+    __tablename__ = "agent_executions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("engineering_tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    agent_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("agent_registry.id", ondelete="SET NULL"), nullable=True
+    )
+    agent_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    agent_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="investigator")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending", index=True)
+    prompt_sent: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    raw_output: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    findings_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    verdict: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class VerificationRun(Base):
+    """Independent test/check execution recorded with real command, output, and exit code."""
+
+    __tablename__ = "verification_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("engineering_tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    command: Mapped[str] = mapped_column(Text, nullable=False)
+    working_dir: Mapped[str] = mapped_column(String(512), nullable=False, default=".")
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="NOT_RUN", index=True)
+    exit_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stdout: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    stderr: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+class ControlPlaneApproval(Base):
+    """Human approval gate before repository modification, push, or draft PR publication."""
+
+    __tablename__ = "control_plane_approvals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    task_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("engineering_tasks.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    action_type: Mapped[str] = mapped_column(String(32), nullable=False, default="draft_pr")
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending", index=True)
+    proposed_changes: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    verification_status: Mapped[str] = mapped_column(String(16), nullable=False, default="NOT_RUN")
+    requested_by: Mapped[str] = mapped_column(String(255), nullable=False, default="orion")
+    decided_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)

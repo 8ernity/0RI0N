@@ -6,6 +6,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  Bot,
   ChevronDown,
   ChevronRight,
   CircleQuestionMark,
@@ -396,6 +397,7 @@ export function Sidebar() {
     { label: "Repositories", href: "/repositories", icon: FolderGit2 },
     { label: "CI Monitor", href: "/ci-monitor", icon: Workflow },
     { label: "Mission Control", href: "/mission-control", icon: Activity },
+    { label: "Agent Control Center", href: "/control-plane", icon: Bot },
     { label: "Pull Requests", href: "/pull-requests", icon: GitPullRequest },
     { label: "Security", href: "/security", icon: ShieldCheck },
     { label: "Integrations", href: "/integrations", icon: Plug },

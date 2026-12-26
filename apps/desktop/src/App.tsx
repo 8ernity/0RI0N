@@ -22,6 +22,7 @@ import CIMonitorPage from "@web/app/ci-monitor/page";
 import PullRequestsPage from "@web/app/pull-requests/page";
 import IntegrationsPage from "@web/app/integrations/page";
 import MissionControlPage from "@web/app/mission-control/page";
+import ControlPlanePage from "@web/app/control-plane/page";
 import SettingsRoutePage from "@web/app/settings/page";
 import BillingRoutePage from "@web/app/billing/page";
 
@@ -50,6 +51,8 @@ function renderRouteContent(route: DesktopRoute) {
       return <IntegrationsPage />;
     case "mission-control":
       return <MissionControlPage />;
+    case "control-plane":
+      return <ControlPlanePage />;
     case "dashboard":
     default:
       return <OrionHomePage />;

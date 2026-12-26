@@ -7,6 +7,7 @@ export interface DesktopRoute {
     | "repositories"
     | "pull-requests"
     | "mission-control"
+    | "control-plane"
     | "billing"
     | "settings";
   sessionId?: string;
@@ -50,6 +51,8 @@ export function parseDesktopRoute(rawUrlOrPath: string): DesktopRoute {
     name = "pull-requests";
   } else if (cleanPath.startsWith("/mission-control")) {
     name = "mission-control";
+  } else if (cleanPath.startsWith("/control-plane")) {
+    name = "control-plane";
   } else if (cleanPath.startsWith("/billing")) {
     name = "billing";
   } else if (cleanPath.startsWith("/settings")) {
