@@ -71,7 +71,7 @@ orion.db
 *.db
 *.sqlite
 *.sqlite3
-data/
+/data/
 local_sandboxes/
 scratch/
 *.bak
