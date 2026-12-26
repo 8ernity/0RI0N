@@ -1,6 +1,6 @@
 "use client";
 
-import React, { Suspense, useEffect, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   ArrowDown,
@@ -15,6 +15,7 @@ import {
   Wrench,
 } from "lucide-react";
 import { api } from "../lib/api-client";
+import { ScheduleTaskPanel } from "../components/chat/ScheduleTaskPanel";
 import {
   MessageRecord,
   ProviderInfo,
@@ -71,6 +72,8 @@ function OrionHomeContent() {
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [showContextPopover, setShowContextPopover] = useState(false);
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [automationActive, setAutomationActive] = useState(false);
 
   // Active conversation state
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
@@ -78,6 +81,10 @@ function OrionHomeContent() {
   useEffect(() => {
     currentSessionIdRef.current = currentSessionId;
   }, [currentSessionId]);
+  const selectedRepoIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    selectedRepoIdRef.current = selectedRepo;
+  }, [selectedRepo]);
   const [currentSession, setCurrentSession] = useState<SessionSummary | null>(null);
   const [loadingSession, setLoadingSession] = useState(false);
   const [handingOff, setHandingOff] = useState(false);
@@ -148,17 +155,65 @@ function OrionHomeContent() {
     };
   }, [showContextPopover]);
 
+  const resetActiveConversation = useCallback(() => {
+    sessionLoadVersion.current += 1;
+    setLoadingSession(false);
+    currentSessionIdRef.current = null;
+    setPendingSessionId(null);
+    setCurrentSessionId(null);
+    setCurrentSession(null);
+    setMessages([]);
+    setError(null);
+    setHandoffPreview(null);
+    setChangesFor(null);
+    setAutomationOpen(false);
+    setAutomationActive(false);
+  }, []);
+
+  // Repository changes from other surfaces (for example Monitoring settings or another tab)
+  // must never mutate an open conversation: changing repo always starts a fresh chat.
+  const applyExternalRepoChange = useCallback((nextRepoId: string | null) => {
+    const normalized = nextRepoId || "";
+    if (normalized === (selectedRepoIdRef.current || "")) {
+      return;
+    }
+    if (currentSessionIdRef.current) {
+      resetActiveConversation();
+      if (typeof window !== "undefined") {
+        window.history.pushState(null, "", "/");
+      }
+    }
+    selectedRepoIdRef.current = normalized || null;
+    setSelectedRepo(normalized || null);
+  }, [resetActiveConversation]);
+
   async function loadSession(id: string) {
     const version = ++sessionLoadVersion.current;
     setLoadingSession(true);
     setCurrentSession(null);
     setMessages([]);
+    setAutomationOpen(false);
+    setAutomationActive(false);
     try {
       setCurrentSessionId(id);
+      currentSessionIdRef.current = id;
       const [sess, msgs] = await Promise.all([api.getSession(id), api.listMessages(id)]);
       if (version !== sessionLoadVersion.current) return;
       setCurrentSession(sess);
-      setSelectedRepo(sess.repo_id || "");
+      const sessionRepoId = sess.repo_id || "";
+      selectedRepoIdRef.current = sessionRepoId || null;
+      setSelectedRepo(sessionRepoId);
+      if (typeof window !== "undefined") {
+        try {
+          if (sessionRepoId) {
+            window.localStorage?.setItem("orion_active_repo_id", sessionRepoId);
+          } else {
+            window.localStorage?.removeItem("orion_active_repo_id");
+          }
+        } catch {
+          // Ignore storage errors
+        }
+      }
       setMessages(msgs);
       if (sess.model) {
         setModel(sess.model);
@@ -191,8 +246,16 @@ function OrionHomeContent() {
       setMessages([]);
       setChangesFor(null);
       setPrompt("");
+      setAutomationOpen(false);
+      setAutomationActive(false);
       if (res.session.repo_id) {
+        selectedRepoIdRef.current = res.session.repo_id;
         setSelectedRepo(res.session.repo_id);
+        try {
+          window.localStorage?.setItem("orion_active_repo_id", res.session.repo_id);
+        } catch {
+          // Ignore storage errors
+        }
       }
       if (typeof window !== "undefined") {
         window.history.pushState(null, "", `/?session=${encodeURIComponent(res.session.id)}`);
@@ -219,9 +282,15 @@ function OrionHomeContent() {
       setCurrentSessionId(null);
       setCurrentSession(null);
       setMessages([]);
+      setAutomationOpen(false);
+      setAutomationActive(false);
       const stored = readStoredActiveRepoId();
       if (stored) {
+        selectedRepoIdRef.current = stored;
         setSelectedRepo(stored);
+      } else {
+        selectedRepoIdRef.current = null;
+        setSelectedRepo(null);
       }
     });
     return () => cancelAnimationFrame(frame);
@@ -237,7 +306,11 @@ function OrionHomeContent() {
       setMessages([]);
       setPrompt("");
       setError(null);
-      setSelectedRepo(readStoredActiveRepoId());
+      setAutomationOpen(false);
+      setAutomationActive(false);
+      const stored = readStoredActiveRepoId();
+      selectedRepoIdRef.current = stored;
+      setSelectedRepo(stored);
       if (typeof window !== "undefined") {
         window.history.pushState(null, "", "/");
       }
@@ -251,13 +324,13 @@ function OrionHomeContent() {
     };
 
     const handleActiveRepoChanged = (e: Event) => {
-      const custom = e as CustomEvent<{ repoId?: string }>;
-      setSelectedRepo(custom.detail?.repoId || null);
+      const custom = e as CustomEvent<{ repoId?: string | null }>;
+      applyExternalRepoChange(custom.detail?.repoId || null);
     };
 
     const handleStorageChange = (e: StorageEvent) => {
       if (e.key === "orion_active_repo_id") {
-        setSelectedRepo(e.newValue || null);
+        applyExternalRepoChange(e.newValue || null);
       }
     };
 
@@ -280,7 +353,7 @@ function OrionHomeContent() {
       window.removeEventListener("orion:active-repo-changed", handleActiveRepoChanged);
       window.removeEventListener("storage", handleStorageChange);
     };
-  }, []);
+  }, [applyExternalRepoChange]);
 
   // Live elapsed counter while waiting for a new or follow-up response
   useEffect(() => {
@@ -318,16 +391,13 @@ function OrionHomeContent() {
       currentSessionId &&
       shouldConfirm &&
       !window.confirm(
-        "Switch repository and start a new conversation? The existing conversation will keep its original repository."
+        "Changing the repository requires a new chat. Start a new conversation with this repository? The current conversation stays bound to its original repository."
       )
     ) {
       return;
     }
-    sessionLoadVersion.current += 1;
-    setCurrentSessionId(null);
-    setCurrentSession(null);
-    setMessages([]);
-    setError(null);
+    resetActiveConversation();
+    selectedRepoIdRef.current = repoId || null;
     setSelectedRepo(repoId);
     if (typeof window !== "undefined") {
       try {
@@ -344,6 +414,22 @@ function OrionHomeContent() {
       }
     }
     window.history.pushState(null, "", "/");
+  }
+
+  async function handleSelectModel(fullVal: string) {
+    if (!fullVal) return;
+    setModel(fullVal);
+    if (!currentSessionId) return;
+    setCurrentSession((prev) => (prev ? { ...prev, model: fullVal } : prev));
+    try {
+      const updated = await api.updateSession(currentSessionId, { model: fullVal });
+      setCurrentSession(updated);
+      if (updated.model) {
+        setModel(updated.model);
+      }
+    } catch {
+      // The selected model is still sent with the next message; don't block selection.
+    }
   }
 
   const handleSendMessage = async (
@@ -386,24 +472,63 @@ function OrionHomeContent() {
           attachments: optimisticImages(images),
           created_at: new Date(startedAt).toISOString(),
         };
-        const clientSessionId = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : undefined;
-        setPendingSessionId(clientSessionId ?? null);
+        const clientSessionId =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `temp-session-${startedAt}`;
+        setPendingSessionId(clientSessionId);
         setMessages([optimisticUserMsg]);
         if (!customPrompt) setPrompt("");
         setElapsedSeconds(0);
         setPendingStartedAt(startedAt);
         setSubmitting(true);
-        const session = await api.createSession({
-          title: textToSubmit.split("\n")[0].slice(0, 48) || (images.length ? "Image" : "New Task"),
-          repo_id: selectedRepo || null,
-          workspace_id: activeRepository?.workspace_id,
-          model,
-          mode: "interactive",
-          permission_profile: "standard",
-          initial_prompt: textToSubmit || undefined,
-          initial_attachments: images.length ? toPayload(images) : undefined,
-          session_id: clientSessionId,
-        });
+
+        // Immediately show the new chat in the sidebar before the backend/AI call finishes.
+        if (typeof window !== "undefined") {
+          const optimisticTitle = textToSubmit.trim().replace(/\s+/g, " ").slice(0, 60) || "New chat";
+          const nowIso = new Date(startedAt).toISOString();
+          window.dispatchEvent(
+            new CustomEvent("orion:session-created", {
+              detail: {
+                id: clientSessionId,
+                workspace_id: activeRepository?.workspace_id || "",
+                repo_id: selectedRepo || null,
+                title: optimisticTitle,
+                status: "active",
+                mode: "interactive",
+                model,
+                created_at: nowIso,
+                updated_at: nowIso,
+                optimistic: true,
+              },
+            }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("orion:session-selected", { detail: { sessionId: clientSessionId } }),
+          );
+        }
+
+        // ORION names the chat from its content; do not send a copy of the first message.
+        let session: Awaited<ReturnType<typeof api.createSession>>;
+        try {
+          session = await api.createSession({
+            repo_id: selectedRepo || null,
+            workspace_id: activeRepository?.workspace_id,
+            model,
+            mode: "interactive",
+            permission_profile: "standard",
+            initial_prompt: textToSubmit || undefined,
+            initial_attachments: images.length ? toPayload(images) : undefined,
+            session_id: clientSessionId.startsWith("temp-session-") ? undefined : clientSessionId,
+          });
+        } catch (err) {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(
+              new CustomEvent("orion:session-create-failed", { detail: { id: clientSessionId } }),
+            );
+          }
+          throw err;
+        }
 
         setCurrentSessionId(session.id);
         setCurrentSession(session);
@@ -426,6 +551,11 @@ function OrionHomeContent() {
         );
 
         if (typeof window !== "undefined") {
+          if (session.id !== clientSessionId) {
+            window.dispatchEvent(
+              new CustomEvent("orion:session-create-failed", { detail: { id: clientSessionId } }),
+            );
+          }
           window.history.pushState(null, "", `/?session=${session.id}`);
           window.dispatchEvent(new CustomEvent("orion:session-created", { detail: session }));
           window.dispatchEvent(new CustomEvent("orion:session-selected", { detail: { sessionId: session.id } }));
@@ -433,6 +563,9 @@ function OrionHomeContent() {
         setPendingStartedAt(null);
         setPendingSessionId(null);
         setSubmitting(false);
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("orion:sessions-changed"));
+        }, 6000);
       } else {
         const startedAt = Date.now();
         const optimisticUserMsg: MessageRecord = {
@@ -470,6 +603,10 @@ function OrionHomeContent() {
         setPendingStartedAt(null);
         setPendingSessionId(null);
         setSendingMessage(false);
+        // The API names the chat right after the reply, so refresh the list again soon.
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("orion:sessions-changed"));
+        }, 6000);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to process request");
@@ -485,11 +622,8 @@ function OrionHomeContent() {
   };
 
   const handleResetToNew = () => {
-    setCurrentSessionId(null);
-    setCurrentSession(null);
-    setMessages([]);
+    resetActiveConversation();
     setPrompt("");
-    setError(null);
     if (typeof window !== "undefined") {
       window.history.pushState(null, "", "/");
       window.dispatchEvent(new CustomEvent("orion:new-task"));
@@ -826,6 +960,17 @@ function OrionHomeContent() {
                 {error}
               </div>
             )}
+            <ScheduleTaskPanel
+              key={currentSessionId ?? "no-session"}
+              sessionId={currentSessionId}
+              repoId={activeRepoId || null}
+              defaultPrompt={
+                [...messages].reverse().find((m) => m.role === "user")?.content || prompt
+              }
+              open={automationOpen}
+              onOpenChange={setAutomationOpen}
+              onActiveChange={setAutomationActive}
+            />
             <ChatComposer
               prompt={prompt}
               onPromptChange={setPrompt}
@@ -840,8 +985,11 @@ function OrionHomeContent() {
               onSelectRepository={selectRepository}
               providers={providers}
               model={model}
-              onSelectModel={setModel}
+              onSelectModel={(val) => void handleSelectModel(val)}
               modelDisplayLabel={getModelDisplayLabel()}
+              automationOpen={automationOpen}
+              automationActive={automationActive}
+              onToggleAutomation={() => setAutomationOpen((value) => !value)}
             />
             <div className="text-[11.5px] text-center pt-2" style={{ color: "var(--orion-text-secondary)" }}>
               ORION may produce bugs or unintended patches. Verify code changes before merging.
@@ -874,7 +1022,7 @@ function OrionHomeContent() {
               onSelectRepository={selectRepository}
               providers={providers}
               model={model}
-              onSelectModel={setModel}
+              onSelectModel={(val) => void handleSelectModel(val)}
               modelDisplayLabel={getModelDisplayLabel()}
             />
 

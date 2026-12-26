@@ -5,6 +5,7 @@ import {
   ArrowUp,
   Check,
   ChevronDown,
+  Clock,
   FileText,
   FolderGit2,
   ImagePlus,
@@ -39,6 +40,9 @@ interface ChatComposerProps {
   model: string;
   onSelectModel: (fullVal: string) => void;
   modelDisplayLabel: string;
+  automationOpen?: boolean;
+  automationActive?: boolean;
+  onToggleAutomation?: () => void;
 }
 
 const MAX_ATTACHMENT_BYTES = 32 * 1024;
@@ -70,6 +74,9 @@ export function ChatComposer({
   model,
   onSelectModel,
   modelDisplayLabel,
+  automationOpen = false,
+  automationActive = false,
+  onToggleAutomation,
 }: ChatComposerProps) {
   const [attachments, setAttachments] = useState<AttachedContextFile[]>([]);
   const [attachNotice, setAttachNotice] = useState<string | null>(null);
@@ -202,6 +209,14 @@ export function ChatComposer({
       }
     };
     recognition.start();
+  };
+
+  const handleRepoSelectChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
+    const nextRepoId = e.target.value;
+    // Keep the controlled select on the active repository until the switch is accepted.
+    // If the user cancels the confirmation, the UI still shows the bound repository.
+    e.target.value = activeRepoId;
+    onSelectRepository(nextRepoId);
   };
 
   const handleSubmit = () => {
@@ -382,6 +397,48 @@ export function ChatComposer({
               <Plus className="h-4 w-4" strokeWidth={1.8} />
             </button>
 
+            {onToggleAutomation && (
+              <button
+                type="button"
+                onClick={onToggleAutomation}
+                disabled={disabled}
+                aria-expanded={automationOpen}
+                aria-label="Automation timer"
+                title={
+                  automationOpen
+                    ? "Close automation timer settings"
+                    : "Set an automation timer for this chat"
+                }
+                className="relative flex h-8 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] transition hover:bg-[var(--orion-surface-hover)] cursor-pointer focus:outline-none focus-visible:ring-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{
+                  backgroundColor:
+                    automationOpen || automationActive
+                      ? "color-mix(in srgb, var(--orion-accent) 16%, var(--orion-surface))"
+                      : "var(--orion-surface)",
+                  borderColor:
+                    automationOpen || automationActive
+                      ? "var(--orion-accent)"
+                      : "var(--orion-border)",
+                  color:
+                    automationOpen || automationActive
+                      ? "var(--orion-accent)"
+                      : "var(--orion-text-secondary)",
+                }}
+              >
+                <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.9} />
+                <span className="hidden sm:inline">Automate</span>
+                {automationActive && (
+                  <span
+                    className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full"
+                    style={{
+                      backgroundColor: "var(--orion-accent)",
+                      boxShadow: "0 0 0 2px var(--orion-input)",
+                    }}
+                  />
+                )}
+              </button>
+            )}
+
             {repos.length > 0 && (
               <div
                 className="hidden sm:flex items-center gap-1.5 shrink-0 rounded-full border px-2.5 py-1 text-[12px]"
@@ -401,7 +458,7 @@ export function ChatComposer({
                   }
                   value={activeRepoId}
                   disabled={disabled || sending}
-                  onChange={(e) => onSelectRepository(e.target.value)}
+                  onChange={handleRepoSelectChange}
                   className="bg-transparent text-[12px] focus:outline-none cursor-pointer max-w-[140px] truncate"
                   style={{ color: "var(--orion-text)" }}
                 >
@@ -462,7 +519,7 @@ export function ChatComposer({
                       value={activeRepoId}
                       disabled={disabled || sending}
                       onChange={(e) => {
-                        onSelectRepository(e.target.value);
+                        handleRepoSelectChange(e);
                         setIsCompactMenuOpen(false);
                       }}
                       className="mt-1 w-full rounded-lg border px-2 py-1.5 text-[12px]"
@@ -491,10 +548,16 @@ export function ChatComposer({
               <button
                 type="button"
                 onClick={() => setIsModelMenuOpen((prev) => !prev)}
-                className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[12.5px] transition hover:bg-[var(--orion-surface-hover)] cursor-pointer select-none focus:outline-none focus-visible:ring-2"
-                style={{ color: "var(--orion-text-secondary)" }}
-                title={`Model: ${model}`}
+                className="flex items-center gap-1 rounded-full border px-2.5 py-1 text-[12px] transition hover:bg-[var(--orion-surface-hover)] cursor-pointer select-none focus:outline-none focus-visible:ring-2"
+                style={{
+                  backgroundColor: "var(--orion-surface)",
+                  borderColor: "var(--orion-border)",
+                  color: "var(--orion-text-secondary)",
+                }}
+                title={`AI model: ${model} — click to change`}
                 aria-label="Select AI Model"
+                aria-haspopup="listbox"
+                aria-expanded={isModelMenuOpen}
               >
                 <span className="truncate max-w-[130px]">{modelDisplayLabel}</span>
                 <ChevronDown
@@ -506,6 +569,8 @@ export function ChatComposer({
 
               {isModelMenuOpen && (
                 <div
+                  role="listbox"
+                  aria-label="AI models"
                   className="absolute right-0 bottom-full mb-2.5 w-72 rounded-xl border shadow-2xl py-1.5 z-50 max-h-80 overflow-y-auto"
                   style={{
                     backgroundColor: "var(--orion-surface)",
@@ -514,7 +579,7 @@ export function ChatComposer({
                 >
                   {providers.length === 0 ? (
                     <div className="px-3 py-2 text-[12px]" style={{ color: "var(--orion-text-secondary)" }}>
-                      No models discovered
+                      No models discovered. Add a provider credential in Settings → AI Models.
                     </div>
                   ) : (
                     providers.map((p) => (

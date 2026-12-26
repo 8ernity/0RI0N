@@ -16,6 +16,8 @@ from orion_api.db.session import init_db
 from orion_api.logging import configure_logging, request_id_ctx, trace_id_ctx
 from orion_api.routes.approvals import router as approvals_router
 from orion_api.routes.auth import router as auth_router
+from orion_api.routes.billing import router as billing_router
+from orion_api.routes.billing import webhook_router as billing_webhook_router
 from orion_api.routes.ci_runs import router as ci_runs_router
 from orion_api.routes.github_auth import router as github_auth_router
 from orion_api.routes.github_setup import router as github_setup_router
@@ -70,6 +72,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if (
             path.startswith("/webhooks/")
+            or path.startswith("/api/v1/billing/webhooks/")
             or path in (
                 "/auth/desktop/pairing/initiate",
                 "/auth/desktop/pairing/exchange",
@@ -211,9 +214,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         embedded_worker = EmbeddedWorker()
         await embedded_worker.start()
+    schedule_runner_task = None
+    if settings.app_env != "test":
+        from orion_api.services.chat_schedules import schedule_runner_loop
+
+        schedule_runner_task = asyncio.create_task(schedule_runner_loop())
     try:
         yield
     finally:
+        if schedule_runner_task is not None:
+            schedule_runner_task.cancel()
+            with suppress(Exception, asyncio.CancelledError):
+                await schedule_runner_task
         if embedded_worker is not None:
             await embedded_worker.stop()
         for forwarder in forwarders:
@@ -257,6 +269,8 @@ def create_app() -> FastAPI:
     app.include_router(ci_runs_router)
     app.include_router(repos_router)
     app.include_router(webhooks_router)  # Mounted at /webhooks/github
+    app.include_router(billing_router)
+    app.include_router(billing_webhook_router)
     app.include_router(tasks_router)
     app.include_router(approvals_router)
     app.include_router(policies_router)

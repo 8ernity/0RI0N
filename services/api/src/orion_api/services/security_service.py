@@ -14,13 +14,58 @@ from uuid import uuid4
 
 from orion_api.db.models import Installation, Repository, SecurityScan, VulnerabilityFinding
 from orion_api.services.finding_repair import queue_finding_repair, repair_ineligibility
+from orion_api.services.security_ai_triage import (
+    AI_FALSE_POSITIVE_PREFIX,
+    FindingTriageOutcome,
+    false_positive_reason,
+    suppressed_decisions,
+    verify_findings_with_ai,
+)
 from orion_worker.github_broker import RealGitHubBroker
 from orion_worker.repo_checkout import RepositoryCheckoutError
-from orion_worker.security_scanner import SecurityScanningEngine, sanitize_secret_text
+from orion_worker.security_scanner import FindingRecord, SecurityScanningEngine, sanitize_secret_text
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = logging.getLogger(__name__)
+
+_VALID_SCANNERS = ("sast", "sca", "secrets", "workflows")
+_SCANNER_ALIASES = {
+    "code": "sast",
+    "dependency": "sca",
+    "dependencies": "sca",
+    "secret": "secrets",
+    "workflow": "workflows",
+}
+
+
+def normalize_active_scanners(raw: Any) -> list[str]:
+    """Normalizes chat/monitoring scanner labels to the engine's canonical names."""
+    if not isinstance(raw, list):
+        return list(_VALID_SCANNERS)
+    normalized: list[str] = []
+    for item in raw:
+        key = str(item).strip().lower()
+        if not key:
+            continue
+        mapped = _SCANNER_ALIASES.get(key, key)
+        if mapped not in normalized:
+            normalized.append(mapped)
+    return normalized or list(_VALID_SCANNERS)
+
+
+def _is_skipped_synthetic_fixture(finding: FindingRecord) -> bool:
+    return (
+        finding.category == "secret"
+        and finding.severity == "info"
+        and "[SYNTHETIC_TEST_FIXTURE]" in (finding.description or "")
+    )
+
+
+def _is_ai_false_positive(finding: VulnerabilityFinding) -> bool:
+    return finding.status == "false_positive" and (finding.triage_reason or "").startswith(
+        AI_FALSE_POSITIVE_PREFIX
+    )
 
 
 async def resolve_repo_snapshot(
@@ -78,7 +123,9 @@ class SecurityService:
         repo, installation = row
         branch = custom_branch or repo.default_branch or "main"
         existing_scan = await db.get(SecurityScan, scan_id) if scan_id else None
-        active_scanners = list((repo.monitoring_config_json or {}).get("active_scanners", ["sast", "sca", "secrets", "workflows"]))
+        active_scanners = normalize_active_scanners(
+            (repo.monitoring_config_json or {}).get("active_scanners", ["sast", "sca", "secrets", "workflows"])
+        )
 
         # 2. Prepare Snapshot
         download_dir = tempfile.TemporaryDirectory(prefix="orion-scan-")
@@ -141,8 +188,6 @@ class SecurityService:
                 coverage=coverage,
             )
 
-            download_dir.cleanup()
-
             # 5. Ingest GitHub Alerts if token available
             alert_status: dict[str, Any] = {}
             try:
@@ -158,7 +203,39 @@ class SecurityService:
                 raw_findings.extend(f for f in gh_alerts if {"secret": "secrets"}.get(f.category, f.category) in active_scanners)
             except Exception:
                 alert_status = {name: {"status": "unavailable", "code": "GITHUB_ALERT_AUTH_FAILED"} for name in ("github_dependabot", "github_secret_scanning", "github_code_scanning")}
-            scan.scanners_executed = [*active_scanners, {"coverage": coverage, "github_alerts": alert_status}]
+
+            # 5b. Verify candidate leads with connected workspace AI providers.
+            # Deterministic findings are retained fail-open when no provider exists or the call fails.
+            triage_candidates = [
+                finding for finding in raw_findings if not _is_skipped_synthetic_fixture(finding)
+            ]
+            triage_outcome: FindingTriageOutcome
+            try:
+                triage_outcome = await verify_findings_with_ai(
+                    db,
+                    repo,
+                    triage_candidates,
+                    Path(snapshot_dir),
+                    run_id=scan.id,
+                )
+            except Exception as exc:  # noqa: BLE001 - provider failures must keep deterministic findings
+                logger.exception("AI security finding verification crashed for scan %s", scan.id)
+                triage_outcome = FindingTriageOutcome(
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}"[:300],
+                )
+            suppressed = suppressed_decisions(triage_candidates, triage_outcome)
+            triage_outcome.suppressed = len(suppressed)
+            download_dir.cleanup()
+
+            scan.scanners_executed = [
+                *active_scanners,
+                {
+                    "coverage": coverage,
+                    "github_alerts": alert_status,
+                    "ai_triage": triage_outcome.as_dict(),
+                },
+            ]
 
             # 6. Reconcile with Database Findings
             now = datetime.utcnow()
@@ -170,14 +247,12 @@ class SecurityService:
             low_cnt = 0
 
             for f in raw_findings:
-                if (
-                    f.category == "secret"
-                    and f.severity == "info"
-                    and "[SYNTHETIC_TEST_FIXTURE]" in (f.description or "")
-                ):
+                if _is_skipped_synthetic_fixture(f):
                     continue
                 fp = f.compute_fingerprint(repo.id)
                 active_fingerprints.add(fp)
+                ai_false_positive = suppressed.get(id(f))
+                ai_reason = false_positive_reason(ai_false_positive) if ai_false_positive else None
 
                 # Check if finding already tracked
                 existing_stmt = select(VulnerabilityFinding).where(
@@ -197,10 +272,34 @@ class SecurityService:
                     existing.line_end = f.line_end
                     existing.sanitized_evidence = sanitize_secret_text(f.sanitized_evidence)
                     existing.ai_proposed_patch = f.ai_proposed_patch
-                    if existing.status == "resolved":
-                        existing.status = "open"
-                        existing.resolved_at = None
-                        existing.resolved_commit_sha = None
+                    previously_ai_fp = _is_ai_false_positive(existing)
+                    manually_suppressed = (
+                        existing.status in {"false_positive", "dismissed"} and not previously_ai_fp
+                    )
+                    if not manually_suppressed:
+                        if ai_false_positive:
+                            existing.status = "false_positive"
+                            existing.resolved_at = None
+                            existing.resolved_commit_sha = None
+                            existing.ai_explanation = ai_reason
+                            existing.triage_reason = ai_reason
+                            existing.triaged_at = now
+                            existing.triaged_by = None
+                        elif existing.status == "resolved" or (
+                            previously_ai_fp and id(f) in triage_outcome.decisions
+                        ):
+                            existing.status = "open"
+                            existing.resolved_at = None
+                            existing.resolved_commit_sha = None
+                            if previously_ai_fp:
+                                decision = triage_outcome.decisions.get(id(f))
+                                existing.triage_reason = None
+                                existing.triaged_at = now if decision else existing.triaged_at
+                                if decision:
+                                    existing.ai_explanation = (
+                                        f"{AI_FALSE_POSITIVE_PREFIX}reclassified as {decision.verdict} "
+                                        f"({decision.confidence} confidence): {decision.explanation}"
+                                    )[:1200]
                 else:
                     # New finding
                     finding_rec = VulnerabilityFinding(
@@ -224,9 +323,11 @@ class SecurityService:
                         line_end=f.line_end,
                         sanitized_evidence=sanitize_secret_text(f.sanitized_evidence),
                         remediation_guidance=f.remediation_guidance,
-                        ai_explanation=f.ai_explanation,
+                        ai_explanation=ai_reason if ai_false_positive else f.ai_explanation,
                         ai_proposed_patch=f.ai_proposed_patch,
-                        status="open",
+                        status="false_positive" if ai_false_positive else "open",
+                        triage_reason=ai_reason,
+                        triaged_at=now if ai_false_positive else None,
                         first_seen_at=now,
                         last_seen_at=now,
                         github_alert_id=f.github_alert_id,
@@ -234,7 +335,7 @@ class SecurityService:
                     )
                     db.add(finding_rec)
 
-                recorded = existing or finding_rec
+                recorded = existing if existing is not None else finding_rec
                 is_suppressed = recorded.status in {"false_positive", "dismissed"}
                 if not is_suppressed:
                     if (repo.enable_monitoring and (repo.monitoring_config_json or {}).get("auto_repair")

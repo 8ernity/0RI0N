@@ -1,10 +1,21 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Info, Loader2 } from "lucide-react";
+import Link from "next/link";
+import { Info, Loader2, Sparkles } from "lucide-react";
 import { api } from "../../../lib/api-client";
 import { UsageSummary } from "../../../types/settings";
 import { SettingsRow, SettingsSection } from "../SettingsPrimitives";
+
+function formatLabel(value: string): string {
+  return value
+    .replace(/[._-]+/g, " ")
+    .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+function formatMoney(cents: number): string {
+  return `$${(cents / 100).toFixed(2)}`;
+}
 
 export function UsageBillingSettings({ highlightId }: { highlightId?: string | null }) {
   const [usage, setUsage] = useState<UsageSummary | null>(null);
@@ -37,6 +48,8 @@ export function UsageBillingSettings({ highlightId }: { highlightId?: string | n
       </div>
     );
   }
+
+  const billing = usage.billing ?? null;
 
   return (
     <div>
@@ -89,11 +102,76 @@ export function UsageBillingSettings({ highlightId }: { highlightId?: string | n
         </SettingsRow>
       </SettingsSection>
 
-      <SettingsSection title="Billing & Plan" description="Payment and subscription integration status.">
-        <SettingsRow label="Subscription & Payment Methods" description="No billing processor is enabled on this deployment.">
-          <span className="rounded-md px-2.5 py-1 text-xs" style={{ backgroundColor: "var(--orion-surface)", color: "var(--orion-text-secondary)" }}>
-            Not Enabled
-          </span>
+      <SettingsSection
+        title="Subscription & Billing"
+        description="Workspace plan, allowance usage, pay-as-you-go controls, invoices, and payment status."
+      >
+        <SettingsRow
+          label="Current Plan"
+          description="Effective workspace plan from the backend subscription catalog."
+        >
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <span className="font-medium text-[13px]" style={{ color: "var(--orion-text)" }}>
+              {billing?.plan_name || usage.plan || "Free"}
+            </span>
+            <span
+              className="rounded-md px-2.5 py-1 text-xs"
+              style={{ backgroundColor: "var(--orion-surface)", color: "var(--orion-text-secondary)" }}
+            >
+              {billing ? formatLabel(billing.status) : "Loading"}
+            </span>
+          </div>
+        </SettingsRow>
+
+        {billing && (
+          <>
+            <SettingsRow label="Payment Status" description="Latest verified payment or subscription state.">
+              <span className="font-mono text-[12.5px]">{formatLabel(billing.payment_status)}</span>
+            </SettingsRow>
+
+            <SettingsRow label="Monthly Workflow Allowance" description="Workflows consumed in the current billing period.">
+              <span className="font-mono text-[13px]">
+                {billing.workflows_used.toLocaleString()} / {billing.workflow_limit.toLocaleString()}
+              </span>
+            </SettingsRow>
+
+            <SettingsRow label="Workflow Credits & Pay-as-you-go" description="Credits available for additional workflows beyond the monthly allowance.">
+              <span className="text-right font-mono text-[12.5px]">
+                {billing.credits_balance.toLocaleString()} credits
+                <span className="block text-[11px]" style={{ color: "var(--orion-text-secondary)" }}>
+                  Overage {billing.overage_enabled ? "allowed" : "disabled"} · cap{" "}
+                  {formatMoney(billing.monthly_spend_cap_cents)}
+                </span>
+              </span>
+            </SettingsRow>
+          </>
+        )}
+
+        <SettingsRow
+          label="Plan, Credits & Invoices"
+          description="Configure repository slots, monitoring, memory agents, workflow limits, execution infrastructure, seats, credits, and payment methods."
+        >
+          <Link
+            href="/billing"
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white transition hover:opacity-90"
+            style={{ backgroundColor: "var(--orion-accent)" }}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            Open Subscription &amp; Billing
+          </Link>
+        </SettingsRow>
+
+        <SettingsRow
+          label="AI Provider Keys (BYOK)"
+          description="AI provider token costs are supplied by you and billed directly by your provider, separate from ORION charges."
+        >
+          <Link
+            href="/settings?section=models"
+            className="text-xs font-medium hover:underline"
+            style={{ color: "var(--orion-accent)" }}
+          >
+            Manage AI provider keys
+          </Link>
         </SettingsRow>
       </SettingsSection>
     </div>

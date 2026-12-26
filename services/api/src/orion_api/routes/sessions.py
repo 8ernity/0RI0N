@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncGenerator
 from copy import deepcopy
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -25,6 +25,7 @@ from orion_api.auth.dependencies import (
 from orion_api.config import get_settings
 from orion_api.db.models import (
     AuditEvent,
+    ChatSchedule,
     Installation,
     Message,
     MessageAttachment,
@@ -46,6 +47,7 @@ from orion_api.services.chat_images import (
     validate_images,
 )
 from orion_api.services.chat_monitoring import apply_chat_monitoring_command, parse_monitoring_command
+from orion_api.services.chat_schedules import build_schedule, parse_time_of_day, serialize_schedule
 from orion_api.services.diff_parser import parse_unified_diff
 from orion_api.services.memory_store import (
     enqueue_memory_sync_event,
@@ -61,8 +63,9 @@ from orion_api.services.repository_source import RepositorySource, RepositorySou
 from orion_api.services.sandbox_service import get_optional_sandbox_service
 from orion_contracts.models import UserRole
 from orion_memory import MemoryEventType, MemoryScope, StructuredHandoffPayload, VerificationStatus
-from orion_orchestrator.agent_runtime import AgentExecutionRuntime, ImageInputError
-from orion_orchestrator.providers.scoped import build_workspace_registry
+from orion_orchestrator.agent_runtime import AgentExecutionRuntime, ImageInputError, is_casual_greeting_prompt
+from orion_orchestrator.chat_titles import fallback_chat_title, title_was_auto_generated
+from orion_orchestrator.providers.scoped import build_workspace_gateway, build_workspace_registry
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -82,6 +85,8 @@ async def _retrieve_session_memory_context(
 ) -> tuple[str, dict[str, Any] | None]:
     """Safely fetches bounded historical context across authorized scopes plus provenance metadata."""
     try:
+        if is_casual_greeting_prompt(query):
+            return "", None
         effective_query = query
         if session is not None and session.parent_session_id:
             parent_hint = f"session handoff {session.parent_session_title or ''}".strip()
@@ -375,9 +380,19 @@ async def _workspace_runtime(workspace_id: str, db: AsyncSession) -> AgentExecut
         reg = get_provider_registry()
     else:
         reg = build_workspace_registry(credentials)
+    triage_gateway = None
+    if credentials:
+        try:
+            triage_gateway = build_workspace_gateway(
+                credentials,
+                max_budget_usd=float(settings.max_model_cost_usd),
+            )
+        except Exception:
+            logger.exception("Could not build workspace AI verification gateway")
     return AgentExecutionRuntime(
         registry=reg,
         allow_env_fallback=allow_env,
+        security_triage_gateway=triage_gateway,
     )
 
 
@@ -398,6 +413,7 @@ class UpdateSessionRequest(BaseModel):
     title: str | None = None
     mode: str | None = None
     status: str | None = None
+    model: str | None = Field(default=None, max_length=100)
 
 
 class CreateMessageRequest(BaseModel):
@@ -457,6 +473,46 @@ def _session_response(s: Session) -> SessionResponse:
         created_at=s.created_at,
         updated_at=s.updated_at,
     )
+
+
+class SessionSearchHit(BaseModel):
+    """One conversation that matches a search from the history palette."""
+
+    session_id: str
+    title: str
+    repo_full_name: str | None = None
+    match: Literal["title", "message"]
+    snippet: str
+    message_role: str | None = None
+    updated_at: datetime
+
+
+def _search_pattern(text: str) -> str:
+    """Escapes SQL LIKE wildcards so a user query matches literally."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+_SNIPPET_WINDOW = 110
+
+
+def _search_snippet(content: str, query: str) -> str:
+    """Plain one-line text around the first match, with ellipses when cut."""
+    flat = re.sub(r"\s+", " ", (content or "")).strip()
+    flat = re.sub(r"[`*_>#]+", "", flat).strip()
+    if not flat:
+        return ""
+    position = flat.lower().find(query.lower())
+    if position < 0:
+        return flat[: _SNIPPET_WINDOW * 2] + ("..." if len(flat) > _SNIPPET_WINDOW * 2 else "")
+    start = max(0, position - _SNIPPET_WINDOW // 2)
+    end = min(len(flat), position + len(query) + _SNIPPET_WINDOW)
+    snippet = flat[start:end].strip()
+    if start > 0:
+        snippet = "..." + snippet
+    if end < len(flat):
+        snippet = snippet + "..."
+    return snippet
 
 
 class SessionHandoffCreateRequest(BaseModel):
@@ -647,6 +703,88 @@ async def list_sessions(
     return [_session_response(s) for s in sessions]
 
 
+@router.get("/search", response_model=list[SessionSearchHit])
+async def search_sessions(
+    q: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(20, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[SessionSearchHit]:
+    """Searches every conversation the user may read, by title and by the user's own messages."""
+    query_text = q.strip()
+    if not query_text:
+        return []
+    user_ws_ids = await get_user_workspace_ids(user.id, db)
+    if not user_ws_ids:
+        return []
+    pattern = _search_pattern(query_text)
+
+    repo_names = dict(
+        (
+            await db.execute(
+                select(Repository.id, Repository.full_name).where(Repository.workspace_id.in_(user_ws_ids))
+            )
+        ).all()
+    )
+
+    hits: list[SessionSearchHit] = []
+    seen: set[str] = set()
+
+    title_rows = (
+        await db.execute(
+            select(Session)
+            .where(Session.workspace_id.in_(user_ws_ids), Session.title.ilike(pattern, escape="\\"))
+            .order_by(desc(Session.updated_at))
+            .limit(limit)
+        )
+    ).scalars().all()
+    for session in title_rows:
+        seen.add(session.id)
+        hits.append(
+            SessionSearchHit(
+                session_id=session.id,
+                title=session.title,
+                repo_full_name=repo_names.get(session.repo_id or ""),
+                match="title",
+                snippet=_search_snippet(session.title, query_text),
+                message_role=None,
+                updated_at=session.updated_at,
+            )
+        )
+
+    if len(hits) < limit:
+        message_rows = (
+            await db.execute(
+                select(Message.content, Message.role, Session)
+                .join(Session, Message.session_id == Session.id)
+                .where(
+                    Session.workspace_id.in_(user_ws_ids),
+                    Message.role == "user",
+                    Message.content.ilike(pattern, escape="\\"),
+                )
+                .order_by(desc(Session.updated_at), desc(Message.created_at))
+                .limit(limit * 5)
+            )
+        ).all()
+        for content, role, session in message_rows:
+            if session.id in seen or len(hits) >= limit:
+                continue
+            seen.add(session.id)
+            hits.append(
+                SessionSearchHit(
+                    session_id=session.id,
+                    title=session.title,
+                    repo_full_name=repo_names.get(session.repo_id or ""),
+                    match="message",
+                    snippet=_search_snippet(content or "", query_text),
+                    message_role=role,
+                    updated_at=session.updated_at,
+                )
+            )
+
+    return hits
+
+
 VALID_MODES = {"autonomous", "interactive", "plan_only", "read_only"}
 VALID_PROFILES = {"read_only", "draft_pr", "maintainer", "standard"}
 
@@ -726,6 +864,8 @@ async def create_session(
     installation_obj: Installation | None = None
     source: RepositorySource | None = None
     pinned_sha: str | None = None
+    initial_prompt_text = (body.initial_prompt or "").strip()
+    greeting_only = bool(initial_prompt_text) and is_casual_greeting_prompt(initial_prompt_text)
 
     if body.repo_id:
         repo_stmt = (
@@ -745,27 +885,29 @@ async def create_session(
                 detail=f"Repository '{body.repo_id}' does not belong to authorized workspace '{ws_id}' or its installation is inactive.",
             )
         repo_obj, installation_obj = repo_row
-        try:
-            source = RepositorySource(repo_obj, installation_obj)
-            pinned_sha = await source.pin()
-            await source.tree()
-        except RepositorySourceError as exc:
-            raise exc.http_error() from exc
+        if not greeting_only:
+            try:
+                source = RepositorySource(repo_obj, installation_obj)
+                pinned_sha = await source.pin()
+                await source.tree()
+            except RepositorySourceError as exc:
+                raise exc.http_error() from exc
 
     session_id = body.session_id.lower() if body.session_id else str(uuid4())
     if body.session_id and await db.scalar(select(Session.id).where(Session.id == session_id)):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="A conversation with this id already exists.")
     sandbox_id = None
-    if source is None:
+    if source is None and not greeting_only:
         optional_sandbox = get_optional_sandbox_service()
         if optional_sandbox is not None:
             sandbox_id = await optional_sandbox.ensure_session_sandbox(session_id)
 
     initial_images = validate_images(body.initial_attachments)
-    title = body.title
-    if title == "New Session" and (body.initial_prompt or initial_images):
-        first_line = (body.initial_prompt or "").strip().split("\n")[0][:45]
-        title = first_line or ("Image" if initial_images else "New Session")
+    auto_title = title_was_auto_generated(body.title, initial_prompt_text)
+    title = body.title.strip() if body.title else "New Session"
+    if auto_title and (initial_prompt_text or initial_images):
+        # A readable name from the request; the model replaces it after the first reply.
+        title = fallback_chat_title(initial_prompt_text, has_images=bool(initial_images))
 
     session = Session(
         id=session_id,
@@ -782,6 +924,7 @@ async def create_session(
     )
     db.add(session)
     await db.flush()
+    pending_title: tuple[str, str] | None = None
 
     if body.initial_prompt or initial_images:
         initial_text = body.initial_prompt or ""
@@ -815,14 +958,17 @@ async def create_session(
             personalization = await _load_personalization_context(user.id, session.workspace_id, db)
             agent_permissions = await _load_workspace_agent_permissions(session.workspace_id, db)
             prompt_text = initial_text.strip() or "Please look at the attached image(s)."
-            memory_context, geniffy_meta = await _retrieve_session_memory_context(
-                db,
-                query=prompt_text,
-                user_id=user.id,
-                workspace_id=session.workspace_id,
-                repo_id=session.repo_id,
-                session=session,
-            )
+            if greeting_only:
+                memory_context, geniffy_meta = "", None
+            else:
+                memory_context, geniffy_meta = await _retrieve_session_memory_context(
+                    db,
+                    query=prompt_text,
+                    user_id=user.id,
+                    workspace_id=session.workspace_id,
+                    repo_id=session.repo_id,
+                    session=session,
+                )
             live_run = live_activity.start_run(session_id, user.id)
             try:
                 turn_res = await runtime.run_turn(
@@ -874,15 +1020,18 @@ async def create_session(
                 verification_json=_merge_geniffy_verification(turn_res.verification, geniffy_meta),
             )
             db.add(agent_msg)
-            await _enqueue_session_memory_event(
-                db,
-                session=session,
-                user_id=user.id,
-                source=source,
-                user_prompt=prompt_text,
-                turn_res=turn_res,
-                message_id=agent_msg.id,
-            )
+            if not greeting_only:
+                await _enqueue_session_memory_event(
+                    db,
+                    session=session,
+                    user_id=user.id,
+                    source=source,
+                    user_prompt=prompt_text,
+                    turn_res=turn_res,
+                    message_id=agent_msg.id,
+                )
+            if auto_title:
+                pending_title = (prompt_text, turn_res.content or "")
         except RepositorySourceError as exc:
             await db.rollback()
             raise exc.http_error() from exc
@@ -905,8 +1054,54 @@ async def create_session(
 
     await db.commit()
     await db.refresh(session)
+    if pending_title is not None:
+        _schedule_session_title(
+            session_id=session.id,
+            workspace_id=session.workspace_id,
+            prompt=pending_title[0],
+            reply=pending_title[1],
+            model=session.model,
+        )
 
     return _session_response(session)
+
+
+_TITLE_TASKS: set[asyncio.Task[None]] = set()
+
+
+def _schedule_session_title(*, session_id: str, workspace_id: str, prompt: str, reply: str, model: str) -> None:
+    """Names the chat after the reply is sent, so a slow model never delays the user.
+
+    The task opens its own database session because the request session is closed.
+    """
+    if is_casual_greeting_prompt(prompt):
+        # "Hello" carries no subject; the model would invent one.
+        return
+
+    async def _run() -> None:
+        try:
+            from orion_api.db.session import get_session_maker
+
+            async with get_session_maker()() as task_db:
+                session = await task_db.get(Session, session_id)
+                if session is None:
+                    return
+                runtime = await _workspace_runtime(workspace_id, task_db)
+                generated = await runtime.propose_chat_title(
+                    user_prompt=prompt,
+                    assistant_reply=reply,
+                    model=model,
+                )
+                if not generated or generated == session.title:
+                    return
+                session.title = generated[:255]
+                await task_db.commit()
+        except Exception as exc:  # noqa: BLE001 - naming must never fail a chat turn
+            logging.getLogger("orion_api.sessions").info("Chat naming skipped: %s", type(exc).__name__)
+
+    task = asyncio.create_task(_run())
+    _TITLE_TASKS.add(task)
+    task.add_done_callback(_TITLE_TASKS.discard)
 
 
 def _next_continued_title(title: str) -> str:
@@ -1192,6 +1387,14 @@ async def update_session(
                 detail=f"Invalid session status: '{body.status}'.",
             )
         session.status = body.status
+    if body.model is not None:
+        cleaned_model = body.model.strip()
+        if not cleaned_model:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Model cannot be empty.",
+            )
+        session.model = cleaned_model
     session.updated_at = datetime.utcnow()
 
     await db.commit()
@@ -1286,6 +1489,181 @@ async def get_attachment(
     )
 
 
+class ChatScheduleCreateRequest(BaseModel):
+    """Timer settings for a repeating task in one chat."""
+
+    prompt: str = Field(min_length=1, max_length=4000)
+    repeat: Literal["daily", "weekdays", "weekly", "monthly", "on_push"] = "daily"
+    time: str = Field(default="09:00", max_length=5)
+    timezone: str = Field(default="UTC", max_length=64)
+    automation_scope: list[
+        Literal[
+            "all",
+            "ci_cd",
+            "bugs",
+            "secrets",
+            "security_vulnerabilities",
+            "dependencies",
+        ]
+    ] = Field(default_factory=lambda: ["all"], min_length=1, max_length=6)
+    min_severity: Literal["low", "medium", "high", "critical"] = "low"
+    ends: Literal["never", "on_date", "after_runs"] = "never"
+    ends_at: datetime | None = None
+    max_runs: int | None = Field(default=None, ge=1, le=500)
+
+
+class ChatScheduleResponse(BaseModel):
+    """A repeating task attached to one chat."""
+
+    id: str
+    session_id: str
+    prompt: str
+    repeat: str
+    time_of_day: str
+    timezone: str
+    automation_scope: list[str] = Field(default_factory=lambda: ["all"])
+    min_severity: str = "low"
+    ends_at: datetime | None = None
+    max_runs: int | None = None
+    runs_count: int
+    status: str
+    next_run_at: datetime | None = None
+    last_run_at: datetime | None = None
+    last_error: str | None = None
+
+
+@router.post("/{session_id}/schedule", response_model=ChatScheduleResponse, status_code=status.HTTP_201_CREATED)
+async def create_chat_schedule(
+    session_id: str,
+    body: ChatScheduleCreateRequest,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ChatScheduleResponse:
+    """Starts a repeating task: ORION re-runs this prompt on the chosen timer and posts the reply."""
+    session = await db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    await _verify_session_access(session, user, db, min_role=UserRole.MAINTAINER)
+
+    try:
+        parse_time_of_day(body.time)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.repeat == "on_push":
+        if not session.repo_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Attach a repository to this chat before using On push.",
+            )
+        repo = await db.get(Repository, session.repo_id)
+        if repo is None or repo.workspace_id != session.workspace_id:
+            raise HTTPException(
+                status_code=400,
+                detail="The repository for this chat is no longer available.",
+            )
+    if body.ends == "on_date" and body.ends_at is None:
+        raise HTTPException(status_code=400, detail="Pick the date the task ends.")
+    if body.ends == "after_runs" and not body.max_runs:
+        raise HTTPException(status_code=400, detail="Pick how many runs the task should do.")
+
+    ends_at = None
+    if body.ends == "on_date" and body.ends_at is not None:
+        ends_at = (
+            body.ends_at.astimezone(timezone.utc).replace(tzinfo=None)
+            if body.ends_at.tzinfo is not None
+            else body.ends_at
+        )
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        if ends_at <= now_utc:
+            raise HTTPException(status_code=400, detail="End date must be in the future.")
+    schedule = build_schedule(
+        session=session,
+        user_id=user.id,
+        prompt=body.prompt.strip(),
+        repeat=body.repeat,
+        time_of_day=body.time,
+        timezone_name=body.timezone,
+        ends_at=ends_at,
+        max_runs=body.max_runs if body.ends == "after_runs" else None,
+        automation_scope=body.automation_scope,
+        min_severity=body.min_severity,
+    )
+    if schedule.status == "ended":
+        raise HTTPException(
+            status_code=400,
+            detail="This timer would end before its first run. Pick a later end date or more runs.",
+        )
+    # A push timer has no scheduled first run, so only the end date matters.
+    # (The end date itself was already validated to be in the future above.)
+
+    # One active timer per chat: saving new settings replaces the previous timer.
+    existing_timers = (
+        await db.scalars(
+            select(ChatSchedule).where(
+                ChatSchedule.session_id == session_id,
+                ChatSchedule.status == "active",
+            )
+        )
+    ).all()
+    replaced_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    for existing in existing_timers:
+        existing.status = "cancelled"
+        existing.next_run_at = None
+        existing.updated_at = replaced_at
+
+    db.add(schedule)
+    await db.commit()
+    await db.refresh(schedule)
+    return ChatScheduleResponse(**serialize_schedule(schedule))
+
+
+@router.get("/{session_id}/schedule", response_model=ChatScheduleResponse | None)
+async def get_chat_schedule(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ChatScheduleResponse | None:
+    """Returns the running timer for this chat, or null."""
+    session = await db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    await _verify_session_access(session, user, db)
+    schedule = await db.scalar(
+        select(ChatSchedule)
+        .where(ChatSchedule.session_id == session_id, ChatSchedule.status == "active")
+        .order_by(desc(ChatSchedule.created_at))
+        .limit(1)
+    )
+    return ChatScheduleResponse(**serialize_schedule(schedule)) if schedule else None
+
+
+@router.delete("/{session_id}/schedule", response_model=ChatScheduleResponse)
+async def cancel_chat_schedule(
+    session_id: str,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ChatScheduleResponse:
+    """Stops the timer for this chat."""
+    session = await db.get(Session, session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    await _verify_session_access(session, user, db, min_role=UserRole.MAINTAINER)
+    schedule = await db.scalar(
+        select(ChatSchedule)
+        .where(ChatSchedule.session_id == session_id, ChatSchedule.status == "active")
+        .order_by(desc(ChatSchedule.created_at))
+        .limit(1)
+    )
+    if schedule is None:
+        raise HTTPException(status_code=404, detail="No timer is running for this chat.")
+    schedule.status = "cancelled"
+    schedule.next_run_at = None
+    schedule.updated_at = datetime.utcnow()
+    await db.commit()
+    await db.refresh(schedule)
+    return ChatScheduleResponse(**serialize_schedule(schedule))
+
+
 @router.post("/{session_id}/messages", response_model=MessageResponse, status_code=status.HTTP_201_CREATED)
 async def post_message(
     session_id: str,
@@ -1301,12 +1679,17 @@ async def post_message(
 
     await _verify_session_access(session, user, db, min_role=UserRole.MAINTAINER)
 
-    try:
-        source = await session_source(session, user, db)
-    except RepositorySourceError as exc:
-        raise exc.http_error() from exc
-
     images = validate_images(body.attachments)
+    prompt_text = body.content.strip() or "Please look at the attached image(s)."
+    greeting_only = not images and is_casual_greeting_prompt(prompt_text)
+    pending_title: tuple[str, str] | None = None
+    source: RepositorySource | None = None
+    if not greeting_only:
+        try:
+            source = await session_source(session, user, db)
+        except RepositorySourceError as exc:
+            raise exc.http_error() from exc
+
     user_msg = Message(
         id=str(uuid4()),
         session_id=session_id,
@@ -1354,15 +1737,17 @@ async def post_message(
         runtime = await _workspace_runtime(session.workspace_id, db)
         personalization = await _load_personalization_context(user.id, session.workspace_id, db)
         agent_permissions = await _load_workspace_agent_permissions(session.workspace_id, db)
-        prompt_text = body.content.strip() or "Please look at the attached image(s)."
-        memory_context, geniffy_meta = await _retrieve_session_memory_context(
-            db,
-            query=prompt_text,
-            user_id=user.id,
-            workspace_id=session.workspace_id,
-            repo_id=session.repo_id,
-            session=session,
-        )
+        if greeting_only:
+            memory_context, geniffy_meta = "", None
+        else:
+            memory_context, geniffy_meta = await _retrieve_session_memory_context(
+                db,
+                query=prompt_text,
+                user_id=user.id,
+                workspace_id=session.workspace_id,
+                repo_id=session.repo_id,
+                session=session,
+            )
         active_model = body.model.strip() if body.model and body.model.strip() else session.model
         if active_model != session.model:
             session.model = active_model
@@ -1435,7 +1820,7 @@ async def post_message(
             content=f"Agent response failed: {exc}. Please verify provider credentials in Integrations.",
         )
     db.add(assistant_msg)
-    if "turn_res" in locals():
+    if "turn_res" in locals() and not greeting_only:
         await _enqueue_session_memory_event(
             db,
             session=session,
@@ -1445,8 +1830,28 @@ async def post_message(
             turn_res=turn_res,
             message_id=assistant_msg.id,
         )
+        first_user_text = next(
+            (
+                m.content
+                for m in prior_messages
+                if m.role == "user" and (m.content or "").strip()
+            ),
+            prompt_text,
+        )
+        if title_was_auto_generated(
+            session.title, first_user_text
+        ) or session.title == fallback_chat_title(first_user_text):
+            pending_title = (first_user_text, assistant_msg.content or "")
     await db.commit()
     await db.refresh(assistant_msg)
+    if pending_title is not None:
+        _schedule_session_title(
+            session_id=session.id,
+            workspace_id=session.workspace_id,
+            prompt=pending_title[0],
+            reply=pending_title[1],
+            model=session.model,
+        )
 
     return _serialize_message(assistant_msg)
 

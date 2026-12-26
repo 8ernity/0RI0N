@@ -56,6 +56,11 @@ def is_orion_web(port: int) -> bool:
             )
             with urllib.request.urlopen(req, timeout=4.0) as resp:
                 content = resp.read().decode("utf-8", errors="ignore")
+                # A Next.js page always references its own build assets. The API's
+                # OAuth redirect stub also contains "ORION", so an ORION word check
+                # alone would report a free port as an active dashboard.
+                if "/_next/" not in content and "__next" not in content:
+                    continue
                 if "ORION" in content or "orion-web" in content or "Orchestrated Repository" in content:
                     return True
         except Exception:

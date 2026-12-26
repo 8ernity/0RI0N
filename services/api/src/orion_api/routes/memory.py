@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Literal
 
@@ -34,6 +35,7 @@ from orion_memory import (
     MemoryApprovalPolicy,
     MemoryEventType,
     MemoryScope,
+    MemoryService,
     OrionMemoryError,
     StructuredHandoffPayload,
     VerificationStatus,
@@ -44,6 +46,8 @@ from sqlalchemy import desc, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/api/v1/memory", tags=["memory"])
+logger = logging.getLogger(__name__)
+_INTEROPERABILITY_AGENTS = ("opencode", "codex", "antigravity", "kiro", "chatgpt")
 
 
 class ScopeConfigOut(BaseModel):
@@ -124,7 +128,7 @@ class HandoffCreateRequest(BaseModel):
     evidence: str = Field(default="No test output recorded.", max_length=1500)
     unresolved: str = Field(default="", max_length=1500)
     next_actions: str = Field(default="", max_length=2000)
-    source_agent: Literal["orion", "opencode", "codex", "chatgpt"] = "orion"
+    source_agent: Literal["orion", "opencode", "codex", "antigravity", "kiro", "chatgpt"] = "orion"
     destination_agent: str = Field(default="all-agents", max_length=80)
     task_id: str | None = Field(default=None, max_length=128)
     # Legacy compatibility fields
@@ -150,7 +154,7 @@ class HandoffCreateRequest(BaseModel):
 class ExchangeMarkerRequest(BaseModel):
     repo_id: str = Field(..., min_length=1)
     workspace_id: str | None = None
-    agent_source: Literal["orion", "opencode", "codex", "chatgpt"] = "orion"
+    agent_source: Literal["orion", "opencode", "codex", "antigravity", "kiro", "chatgpt"] = "orion"
     destination_agent: str = Field(default="all-agents", max_length=80)
     marker: str = Field(..., min_length=6, max_length=160)
     content: str = Field(default="", max_length=1200)
@@ -242,18 +246,20 @@ async def _build_interoperability(
     db: AsyncSession,
     repo_id: str | None,
     health: Any,
-    repo_space_id: str | None,
+    project_space_id: str | None,
+    memory_service: MemoryService | None = None,
 ) -> list[dict[str, Any]]:
     """Returns truthful per-agent interoperability status.
 
-    ORION can verify its own Geniffy SDK connection. OpenCode and Codex write to the same
-    shared project space through externally configured MCP servers; ChatGPT's official plugin
-    uses browser OAuth and reaches only the owner's personal memory. ORION reports external
-    agents as ``user_action_required`` / ``blocked_by_external_configuration`` with no
-    fabricated "connected" claim until a synced exchange marker authored by that agent is
-    observed in its own sync events.
+    ORION verifies its own Geniffy SDK connection and combines synced exchange-marker rows
+    with live provenance in the active shared project space. External agents write to that
+    space through configured MCP servers, so their sources carry ``agent_source`` labels even
+    when direct MCP writes never created an ORION sync-event row. If the shared-space lookup
+    fails, ORION falls back to its own synced markers and never fabricates ``connected``.
+    ChatGPT's official plugin uses browser OAuth and reaches only the owner's personal memory,
+    so it remains ``blocked_by_external_configuration`` until real shared-space provenance exists.
     """
-    observed_agents: set[str] = set()
+    sync_agents: set[str] = set()
     if repo_id:
         rows = (
             await db.execute(
@@ -268,12 +274,83 @@ async def _build_interoperability(
             labels = row.labels_json if isinstance(row.labels_json, dict) else {}
             agent = str(labels.get("agent_source") or "").strip().lower()
             if agent:
-                observed_agents.add(agent)
+                sync_agents.add(agent)
+
+    space_agents: set[str] = set()
+    if project_space_id and memory_service is not None:
+        try:
+            space_agents = await memory_service.detect_agent_provenance(
+                space_id=project_space_id,
+                agents=_INTEROPERABILITY_AGENTS,
+            )
+        except Exception:
+            logger.warning(
+                "Shared-space agent provenance lookup failed; using synced exchange markers only.",
+                exc_info=True,
+            )
+            space_agents = set()
+
+    observed_agents = sync_agents | space_agents
+
+    def _agent_state(agent: str, display_name: str, unverified_detail: str) -> tuple[bool, str]:
+        verified = agent in observed_agents
+        if not verified:
+            return False, unverified_detail
+        in_sync = agent in sync_agents
+        in_space = agent in space_agents
+        if in_sync and in_space:
+            detail = (
+                f"Synced exchange marker and shared-space source provenance "
+                f"(agent_source={agent}) authored by {display_name} observed."
+            )
+        elif in_space:
+            detail = (
+                f"Shared-space source provenance (agent_source={agent}) authored by "
+                f"{display_name} observed in the active project space."
+            )
+        else:
+            detail = (
+                f"Synced exchange marker authored by {display_name} observed in ORION sync events."
+            )
+        return True, detail
 
     orion_status = "connected" if health.connected else ("degraded" if health.enabled else "disabled")
-    opencode_verified = "opencode" in observed_agents
-    codex_verified = "codex" in observed_agents
-    chatgpt_verified = "chatgpt" in observed_agents
+    opencode_verified, opencode_detail = _agent_state(
+        "opencode",
+        "OpenCode",
+        "Configure OpenCode's Geniffy MCP server with a space-limited key for this "
+        "project space (scripts/create_geniffy_space_key.py) and confirm with an exchange marker "
+        "or shared-space source carrying agent_source=opencode.",
+    )
+    codex_verified, codex_detail = _agent_state(
+        "codex",
+        "Codex",
+        "Configure Codex's geniffy-orion MCP server with a space-limited key for this "
+        "project space, disable the personal-memory Geniffy plugin for ORION work, and confirm "
+        "with an exchange marker or shared-space source carrying agent_source=codex.",
+    )
+    antigravity_verified, antigravity_detail = _agent_state(
+        "antigravity",
+        "Antigravity",
+        "Configure Antigravity's geniffy-orion MCP server in ~/.gemini/config/mcp_config.json "
+        "with a space-limited key for this project space and confirm with an exchange marker or "
+        "shared-space source carrying agent_source=antigravity.",
+    )
+    kiro_verified, kiro_detail = _agent_state(
+        "kiro",
+        "Kiro",
+        "Configure Kiro's geniffy-orion MCP server in ~/.kiro/settings/mcp.json "
+        "with ${GENIFFY_PROJECT_MCP_KEY} and confirm with an exchange marker or shared-space "
+        "source carrying agent_source=kiro.",
+    )
+    chatgpt_verified, chatgpt_detail = _agent_state(
+        "chatgpt",
+        "ChatGPT",
+        "ChatGPT's official Geniffy plugin uses browser OAuth, which reaches only the "
+        "owner's personal memory and exposes no space argument; an explicit bridge/relay is "
+        "required to reach this project space. Confirm with a shared-space exchange marker or "
+        "source carrying agent_source=chatgpt.",
+    )
     return [
         {
             "agent": "orion",
@@ -281,48 +358,47 @@ async def _build_interoperability(
             "status": orion_status,
             "verified": bool(health.connected),
             "detail": health.detail or ("Live Geniffy SDK health check passed." if health.connected else health.status),
-            "project_space": repo_space_id,
+            "project_space": project_space_id,
         },
         {
             "agent": "opencode",
             "channel": "geniffy_mcp",
             "status": "connected" if opencode_verified else "user_action_required",
             "verified": opencode_verified,
-            "detail": (
-                "Synced exchange marker authored by OpenCode observed in the shared project space."
-                if opencode_verified
-                else "Configure OpenCode's Geniffy MCP server with a space-limited key for this "
-                "project space (scripts/create_geniffy_space_key.py) and confirm with an exchange marker."
-            ),
-            "project_space": repo_space_id,
+            "detail": opencode_detail,
+            "project_space": project_space_id,
         },
         {
             "agent": "codex",
             "channel": "geniffy_mcp",
             "status": "connected" if codex_verified else "user_action_required",
             "verified": codex_verified,
-            "detail": (
-                "Synced exchange marker authored by Codex observed in the shared project space."
-                if codex_verified
-                else "Configure Codex's geniffy-orion MCP server with a space-limited key for this "
-                "project space, disable the personal-memory Geniffy plugin for ORION work, and confirm "
-                "with an exchange marker."
-            ),
-            "project_space": repo_space_id,
+            "detail": codex_detail,
+            "project_space": project_space_id,
+        },
+        {
+            "agent": "antigravity",
+            "channel": "geniffy_mcp",
+            "status": "connected" if antigravity_verified else "user_action_required",
+            "verified": antigravity_verified,
+            "detail": antigravity_detail,
+            "project_space": project_space_id,
+        },
+        {
+            "agent": "kiro",
+            "channel": "geniffy_mcp",
+            "status": "connected" if kiro_verified else "user_action_required",
+            "verified": kiro_verified,
+            "detail": kiro_detail,
+            "project_space": project_space_id,
         },
         {
             "agent": "chatgpt",
             "channel": "geniffy_mcp",
             "status": "connected" if chatgpt_verified else "blocked_by_external_configuration",
             "verified": chatgpt_verified,
-            "detail": (
-                "Synced exchange marker authored by ChatGPT observed in the shared project space."
-                if chatgpt_verified
-                else "ChatGPT's official Geniffy plugin uses browser OAuth, which reaches only the "
-                "owner's personal memory and exposes no space argument; an explicit bridge/relay is "
-                "required to reach this project space. Confirm with a shared-space exchange marker."
-            ),
-            "project_space": repo_space_id,
+            "detail": chatgpt_detail,
+            "project_space": project_space_id,
         },
     ]
 
@@ -458,7 +534,8 @@ async def get_memory_status(
             db=db,
             repo_id=resolved_repo_id,
             health=health,
-            repo_space_id=repo_cfg.space_id if repo_cfg is not None else None,
+            project_space_id=active_project_space,
+            memory_service=svc,
         ),
     )
 

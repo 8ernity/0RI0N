@@ -121,6 +121,16 @@ async def enable_repository(
     if not repo:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
 
+    if not repo.enabled:
+        from orion_api.services.billing_service import enforce_repository_slot_limit
+
+        await enforce_repository_slot_limit(
+            db,
+            workspace_id=repo.workspace_id,
+            user_id=current_user.id,
+            exclude_repo_id=repo.id,
+        )
+
     repo.enabled = True
 
     # Record audit event

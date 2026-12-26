@@ -361,13 +361,64 @@ export class OrionApiClient {
     return res.json();
   }
 
+  async searchSessions(query: string, limit = 20): Promise<import("../types/contracts").SessionSearchHit[]> {
+    const url = this.resolveUrl("/api/v1/sessions/search", { q: query, limit: String(limit) });
+    const res = await this.fetchAuth(url);
+    if (!res.ok) throw new Error(`Failed to search conversations: ${res.statusText}`);
+    return res.json();
+  }
+
+  async getChatSchedule(sessionId: string): Promise<Record<string, unknown>> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/sessions/${sessionId}/schedule`));
+    if (!res.ok) throw new Error(`Failed to load timer: ${res.statusText}`);
+    return res.json();
+  }
+
+  async createChatSchedule(
+    sessionId: string,
+    data: {
+      prompt: string;
+      repeat: "daily" | "weekdays" | "weekly" | "monthly" | "on_push";
+      time: string;
+      timezone: string;
+      automation_scope?:
+        | Array<
+            | "all"
+            | "ci_cd"
+            | "bugs"
+            | "secrets"
+            | "security_vulnerabilities"
+            | "dependencies"
+          >;
+      min_severity?: "low" | "medium" | "high" | "critical";
+      ends: "never" | "on_date" | "after_runs";
+      ends_at?: string | null;
+      max_runs?: number | null;
+    }
+  ): Promise<Record<string, unknown>> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/sessions/${sessionId}/schedule`), {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+    if (!res.ok) await this.throwError(res, "Failed to start timer");
+    return res.json();
+  }
+
+  async cancelChatSchedule(sessionId: string): Promise<Record<string, unknown>> {
+    const res = await this.fetchAuth(this.resolveUrl(`/api/v1/sessions/${sessionId}/schedule`), {
+      method: "DELETE",
+    });
+    if (!res.ok) throw new Error(`Failed to stop timer: ${res.statusText}`);
+    return res.json();
+  }
+
   async getSession(sessionId: string): Promise<SessionSummary> {
     const res = await this.fetchAuth(this.resolveUrl(`/api/v1/sessions/${sessionId}`));
     if (!res.ok) throw new Error(`Failed to get session: ${res.statusText}`);
     return res.json();
   }
 
-  async updateSession(sessionId: string, data: { title?: string; mode?: string }): Promise<SessionSummary> {
+  async updateSession(sessionId: string, data: { title?: string; mode?: string; model?: string }): Promise<SessionSummary> {
     const res = await this.fetchAuth(this.resolveUrl(`/api/v1/sessions/${sessionId}`), {
       method: "PATCH",
       body: JSON.stringify(data),
@@ -1233,6 +1284,164 @@ export class OrionApiClient {
     );
     if (!res.ok) await this.throwError(res, "Failed to load usage summary");
     return res.json();
+  }
+
+  // --- Subscription & Billing ---
+
+  async getBillingCatalog(): Promise<import("../types/billing").BillingCatalogResponse> {
+    const res = await this.fetchAuth(this.resolveUrl("/api/v1/billing/catalog"));
+    if (!res.ok) await this.throwError(res, "Failed to load billing catalog");
+    return res.json();
+  }
+
+  async getBillingOverview(workspaceId?: string): Promise<import("../types/billing").BillingOverview> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/overview", { workspace_id: workspaceId })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load billing overview");
+    return res.json();
+  }
+
+  async quoteBilling(
+    selection: import("../types/billing").BillingSelection,
+    workspaceId?: string
+  ): Promise<import("../types/billing").BillingQuote> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/quote", { workspace_id: workspaceId }),
+      { method: "POST", body: JSON.stringify(selection) }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to calculate billing quote");
+    return res.json();
+  }
+
+  async subscribeBilling(
+    selection: import("../types/billing").BillingSelection,
+    workspaceId?: string
+  ): Promise<import("../types/billing").BillingCheckoutResult> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/subscription", { workspace_id: workspaceId }),
+      { method: "POST", body: JSON.stringify(selection) }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to update subscription");
+    return res.json();
+  }
+
+  async updateBillingPayg(
+    payload: { overage_enabled?: boolean; monthly_spend_cap_cents?: number },
+    workspaceId?: string
+  ): Promise<{
+    subscription: import("../types/billing").BillingSubscription;
+    entitlements: import("../types/billing").BillingEntitlements;
+  }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/subscription/payg", { workspace_id: workspaceId }),
+      { method: "PATCH", body: JSON.stringify(payload) }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to save pay-as-you-go controls");
+    return res.json();
+  }
+
+  async purchaseBillingCredits(
+    payload: { credits: number; idempotency_key?: string },
+    workspaceId?: string
+  ): Promise<import("../types/billing").BillingCreditPurchaseResult> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/credits/purchase", { workspace_id: workspaceId }),
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to purchase workflow credits");
+    return res.json();
+  }
+
+  async cancelBillingSubscription(
+    atPeriodEnd: boolean = true,
+    workspaceId?: string
+  ): Promise<{
+    subscription: import("../types/billing").BillingSubscription;
+    entitlements: import("../types/billing").BillingEntitlements;
+  }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/subscription/cancel", { workspace_id: workspaceId }),
+      { method: "POST", body: JSON.stringify({ at_period_end: atPeriodEnd }) }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to cancel subscription");
+    return res.json();
+  }
+
+  async resumeBillingSubscription(workspaceId?: string): Promise<{
+    subscription: import("../types/billing").BillingSubscription;
+    entitlements: import("../types/billing").BillingEntitlements;
+  }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/subscription/resume", { workspace_id: workspaceId }),
+      { method: "POST" }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to resume subscription");
+    return res.json();
+  }
+
+  async getBillingEntitlements(params?: {
+    platform?: import("../types/billing").BillingPlatform;
+    deviceId?: string;
+    workspaceId?: string;
+  }): Promise<import("../types/billing").BillingEntitlements> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/entitlements", {
+        workspace_id: params?.workspaceId,
+        platform: params?.platform,
+        device_id: params?.deviceId,
+      })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load workspace entitlements");
+    return res.json();
+  }
+
+  async syncBillingEntitlements(
+    payload: { platform: import("../types/billing").BillingPlatform; device_id?: string },
+    workspaceId?: string
+  ): Promise<import("../types/billing").BillingEntitlements> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/entitlements/sync", { workspace_id: workspaceId }),
+      { method: "POST", body: JSON.stringify(payload) }
+    );
+    if (!res.ok) await this.throwError(res, "Failed to synchronize workspace entitlements");
+    return res.json();
+  }
+
+  async getBillingUsage(workspaceId?: string): Promise<import("../types/billing").BillingUsageResponse> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/usage", { workspace_id: workspaceId })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load billing usage");
+    return res.json();
+  }
+
+  async getBillingPayments(workspaceId?: string): Promise<{
+    payments: import("../types/billing").BillingPaymentRecord[];
+  }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/payments", { workspace_id: workspaceId })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load payment history");
+    return res.json();
+  }
+
+  async getBillingInvoices(workspaceId?: string): Promise<{
+    invoices: import("../types/billing").BillingInvoiceRecord[];
+  }> {
+    const res = await this.fetchAuth(
+      this.resolveUrl("/api/v1/billing/invoices", { workspace_id: workspaceId })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to load invoices");
+    return res.json();
+  }
+
+  async downloadBillingInvoice(invoiceId: string, workspaceId?: string): Promise<string> {
+    const res = await this.fetchAuth(
+      this.resolveUrl(`/api/v1/billing/invoices/${invoiceId}/download`, { workspace_id: workspaceId })
+    );
+    if (!res.ok) await this.throwError(res, "Failed to download invoice");
+    return res.text();
   }
 
   async removeProviderCredential(provider: string, workspaceId?: string): Promise<{ provider: string; status: string }> {

@@ -84,6 +84,16 @@ class RoutineScheduler:
         task_id = str(uuid4())
         run_id = str(uuid4())
 
+        from orion_api.services.billing_service import reserve_workflow_quota
+
+        await reserve_workflow_quota(
+            db,
+            workspace_id=str(repo_id),
+            reference_type="task",
+            reference_id=task_id,
+            idempotency_key=f"task:{task_id}",
+        )
+
         new_task = Task(
             id=task_id,
             workspace_id=str(repo_id),

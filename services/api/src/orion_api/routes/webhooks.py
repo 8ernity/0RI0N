@@ -432,6 +432,14 @@ async def github_webhook_endpoint(
             duplicate=False,
         )
 
+    # Chat automation timers set to "On push" run when their repository receives
+    # a verified push, independent of repository security monitoring settings.
+    if x_github_event == "push":
+        from orion_api.services.chat_schedules import trigger_push_schedules
+
+        if await trigger_push_schedules(db, repo.id):
+            await db.commit()
+
     read_only_monitor = workflow_type == WorkflowType.SECURITY_REMEDIATION and repo.enable_monitoring and (repo.monitoring_config_json or {}).get("read_only_enrollment") is True
     if not repo.enabled and not read_only_monitor:
         return WebhookIntakeResult(
@@ -589,6 +597,17 @@ async def github_webhook_endpoint(
     else:
         task_id = str(uuid4())
         run_id = str(uuid4())
+
+        from orion_api.services.billing_service import reserve_workflow_quota
+
+        await reserve_workflow_quota(
+            db,
+            workspace_id=repo.workspace_id,
+            user_id=None,
+            reference_type="task",
+            reference_id=task_id,
+            idempotency_key=f"task:{task_id}",
+        )
 
         failure_context: dict[str, Any] = {}
 

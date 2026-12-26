@@ -231,6 +231,12 @@ def test_secret_review_distinguishes_redaction_templates_and_fixture_matches() -
         test_uri_secret, = SecretScanner().scan_file("tests/test_db.py", 'url = "postgres://u:p@host/db"')
         assert test_uri_secret.severity == "info"
         assert "[SYNTHETIC_TEST_FIXTURE]" in test_uri_secret.description
+        placeholder_uri, = SecretScanner().scan_file(
+            "backend/tests/test_migration.py",
+            "    'postgresql://user:password@localhost/production',",
+        )
+        assert placeholder_uri.severity == "info"
+        assert "[SYNTHETIC_TEST_FIXTURE]" in placeholder_uri.description
 
 
 def test_external_scanner_tool_runners_with_mocked_clis(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -813,3 +819,149 @@ async def test_initial_prompt_without_provider_does_not_persist_success(
     assert res.status_code == 503, res.text
     assert res.json()["detail"]["code"] == "MODEL_PROVIDER_UNAVAILABLE"
     assert (await test_session.execute(select(Session).where(Session.title == create_payload["title"]))).scalars().first() is None
+
+
+@pytest.mark.asyncio
+async def test_scan_ai_verification_hides_false_positives_and_reopens_real_issues(
+    auth_client: AsyncClient,
+    test_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from orion_api.services import security_ai_triage, security_service
+    from orion_api.services.security_ai_triage import FindingTriageBatch, FindingTriageDecision
+    from orion_api.services.security_service import SecurityService
+
+    user = await _current_user(test_session)
+    _, _, repo = await _create_test_repo(test_session, user)
+    repo.monitoring_config_json = {
+        "active_scanners": ["code", "dependencies", "secrets", "workflows"],
+    }
+    await test_session.commit()
+
+    snapshot = tmp_path / "snapshot_ai_triage"
+    snapshot.mkdir()
+    (snapshot / "app.py").write_text(
+        "def run(user_input):\n    eval(user_input)\n", encoding="utf-8"
+    )
+    (snapshot / "config.py").write_text(
+        "import yaml\n\ndef load_config(text):\n    return yaml.load(text)\n", encoding="utf-8"
+    )
+    (snapshot / "requirements.txt").write_text("requests==2.28.0\n", encoding="utf-8")
+    sha = "c" * 40
+
+    async def source(*args: Any, **kwargs: Any) -> tuple[str, str]:
+        return str(snapshot), sha
+
+    async def unavailable(*args: Any, **kwargs: Any) -> None:
+        raise ValueError("GitHub alert ingestion unavailable in fixture")
+
+    class FakeGateway:
+        primary_provider = "workspace-provider"
+        primary_model = "workspace-model"
+
+        def __init__(self) -> None:
+            self.mark_dependency_fp = True
+            self.fail = False
+            self.calls: list[dict[str, Any]] = []
+
+        async def complete_structured(self, **kwargs: Any) -> tuple[FindingTriageBatch, dict[str, Any]]:
+            self.calls.append(kwargs)
+            if self.fail:
+                raise RuntimeError("provider outage")
+            candidates = kwargs["untrusted_context"][0]["candidates"]
+            decisions = []
+            for candidate in candidates:
+                is_dependency = candidate["rule_id"] == "sca-cve-2023-32681"
+                decisions.append(
+                    FindingTriageDecision(
+                        finding_id=candidate["finding_id"],
+                        verdict=(
+                            "false_positive"
+                            if is_dependency and self.mark_dependency_fp
+                            else "true_positive"
+                        ),
+                        confidence="high",
+                        explanation=(
+                            "Only referenced in an isolated example manifest; not a shipped risk."
+                            if is_dependency and self.mark_dependency_fp
+                            else "Executable risky call accepts untrusted input."
+                        ),
+                    )
+                )
+            return FindingTriageBatch(decisions=decisions), {
+                "provider": "workspace-provider",
+                "model": "workspace-model",
+                "estimated_cost_usd": 0.03,
+            }
+
+    gateway = FakeGateway()
+
+    async def fake_credentials(db: Any, workspace_id: str) -> list[object]:
+        return [object()]
+
+    def fake_build_gateway(credentials: Any, **kwargs: Any) -> FakeGateway:
+        return gateway
+
+    monkeypatch.setattr(security_service, "resolve_repo_snapshot", source)
+    monkeypatch.setattr(security_service.RealGitHubBroker, "_ensure_token", unavailable)
+    monkeypatch.setattr(
+        security_ai_triage, "load_workspace_provider_credentials", fake_credentials
+    )
+    monkeypatch.setattr(security_ai_triage, "build_workspace_gateway", fake_build_gateway)
+
+    scan = await SecurityService().execute_scan(repo.id, test_session, scan_type="scheduled")
+    assert scan.status == "partial"
+    assert scan.scanners_executed[:4] == ["sast", "sca", "secrets", "workflows"]
+    triage = scan.scanners_executed[-1]["ai_triage"]
+    assert triage["status"] == "completed"
+    assert triage["verified"] == 3
+    assert triage["suppressed"] == 1
+    assert triage["provider"] == "workspace-provider"
+    assert scan.findings_count == 2
+    assert scan.critical_count == 1
+    assert scan.high_count == 1
+    assert scan.medium_count == 0
+
+    findings = (
+        await test_session.scalars(
+            select(VulnerabilityFinding).where(VulnerabilityFinding.scan_id == scan.id)
+        )
+    ).all()
+    by_path = {finding.file_path: finding for finding in findings}
+    assert by_path["requirements.txt"].status == "false_positive"
+    assert (by_path["requirements.txt"].triage_reason or "").startswith("AI verification:")
+    assert (by_path["requirements.txt"].ai_explanation or "").startswith("AI verification:")
+    assert by_path["app.py"].status == "open"
+    assert by_path["config.py"].status == "open"
+    assert by_path["requirements.txt"].fingerprint not in {
+        by_path["app.py"].fingerprint,
+        by_path["config.py"].fingerprint,
+    }
+
+    # Default API reporting returns only the actionable open findings.
+    listed = await auth_client.get(f"/api/v1/repos/{repo.id}/security/findings")
+    assert listed.status_code == 200, listed.text
+    assert {row["file_path"] for row in listed.json()} == {"app.py", "config.py"}
+
+    # AI reclassification reopens a previously AI-suppressed candidate.
+    gateway.mark_dependency_fp = False
+    reopened = await SecurityService().execute_scan(repo.id, test_session, scan_type="scheduled")
+    assert reopened.findings_count == 3
+    assert reopened.medium_count == 1
+    assert reopened.scanners_executed[-1]["ai_triage"]["suppressed"] == 0
+    await test_session.refresh(by_path["requirements.txt"])
+    assert by_path["requirements.txt"].status == "open"
+    assert by_path["requirements.txt"].triage_reason is None
+
+    # A provider outage retains deterministic findings fail-open and records failure metadata.
+    gateway.fail = True
+    failed = await SecurityService().execute_scan(repo.id, test_session, scan_type="scheduled")
+    triage_failed = failed.scanners_executed[-1]["ai_triage"]
+    assert triage_failed["status"] == "failed"
+    assert "provider outage" in triage_failed["error"]
+    assert failed.findings_count == 3
+    await test_session.refresh(by_path["app.py"])
+    await test_session.refresh(by_path["requirements.txt"])
+    assert by_path["app.py"].status == "open"
+    assert by_path["requirements.txt"].status == "open"

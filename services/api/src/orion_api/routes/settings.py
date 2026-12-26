@@ -1756,7 +1756,7 @@ async def get_usage_summary(
 
     if not scoped_ws:
         return {
-            "billing_configured": False,
+            "billing_configured": True,
             "plan": None,
             "tasks_total": 0,
             "runs_total": 0,
@@ -1766,7 +1766,9 @@ async def get_usage_summary(
             "measured_cost_usd": 0.0,
             "token_usage_tracked": False,
             "budget_limit_usd": None,
-            "notice": "Billing and subscription plans are not enabled on this deployment. Showing measured local database execution counts only.",
+            "billing": None,
+            "byok_ai_costs_separate": True,
+            "notice": "No workspace is available yet. Subscription and billing activate once you join a workspace.",
         }
 
     tasks_count = (await db.scalar(select(func.count(Task.id)).where(Task.workspace_id.in_(scoped_ws)))) or 0
@@ -1799,9 +1801,24 @@ async def get_usage_summary(
     if ws_pref and isinstance(ws_pref.preferences_json, dict):
         budget_limit = ws_pref.preferences_json.get("agent", {}).get("ai_cost_budget_usd")
 
+    from orion_api.services.billing_service import get_entitlements
+
+    billing_entitlements = await get_entitlements(db, first_ws, current_user.id)
+    await db.commit()
+    billing_summary = {
+        "status": billing_entitlements["status"],
+        "payment_status": billing_entitlements["payment_status"],
+        "plan_name": billing_entitlements["effective_plan"]["name"],
+        "billing_cycle": billing_entitlements["billing_cycle"],
+        "credits_balance": billing_entitlements["usage"]["credits_balance"],
+        "workflow_limit": billing_entitlements["usage"]["included_limit"],
+        "workflows_used": billing_entitlements["usage"]["workflows_used_total"],
+        "overage_enabled": billing_entitlements["payg"]["overage_enabled"],
+        "monthly_spend_cap_cents": billing_entitlements["payg"]["monthly_spend_cap_cents"],
+    }
     return {
-        "billing_configured": False,
-        "plan": None,
+        "billing_configured": True,
+        "plan": billing_entitlements["effective_plan"]["name"],
         "tasks_total": int(tasks_count),
         "runs_total": runs_count,
         "security_scans_total": int(scans_count),
@@ -1810,5 +1827,7 @@ async def get_usage_summary(
         "measured_cost_usd": measured_cost,
         "token_usage_tracked": False,
         "budget_limit_usd": budget_limit,
-        "notice": "Billing and subscription management are not configured on this ORION instance. Figures reflect measured database execution records only.",
+        "billing": billing_summary,
+        "byok_ai_costs_separate": True,
+        "notice": "Subscription & Billing is active. Manage your plan, workflow credits, and invoices on the Billing page. BYOK AI provider costs remain separate from ORION charges.",
     }

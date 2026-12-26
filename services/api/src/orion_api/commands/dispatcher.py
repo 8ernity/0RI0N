@@ -124,6 +124,16 @@ class CommentCommandDispatcher:
         run_id = str(uuid4())
         semantic_key = f"cmd:{command.command}:{command.issue_or_pr_number}:{command.origin_comment_id}"
 
+        from orion_api.services.billing_service import reserve_workflow_quota
+
+        await reserve_workflow_quota(
+            db,
+            workspace_id=str(command.repo_id),
+            reference_type="task",
+            reference_id=task_id,
+            idempotency_key=f"task:{task_id}",
+        )
+
         new_task = Task(
             id=task_id,
             workspace_id=str(command.repo_id),

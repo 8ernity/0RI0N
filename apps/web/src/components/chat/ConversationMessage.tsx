@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api } from "../../lib/api-client";
+import { parseServerDate } from "../../lib/datetime";
 import { ChatDraftPrProposal, MessageRecord, MonitoringAlertPayload } from "../../types/contracts";
 import { MarkdownView } from "../common/MarkdownView";
 import { AgentSteps } from "./AgentSteps";
@@ -455,7 +456,7 @@ export function ConversationMessage({
             ORION
           </span>
           <span className="text-[11px]" style={{ color: "var(--orion-text-secondary)" }}>
-            {new Date(message.created_at).toLocaleTimeString([], {
+            {parseServerDate(message.created_at).toLocaleTimeString([], {
               hour: "2-digit",
               minute: "2-digit",
               hour12: timestampFormat === "absolute_12h",

@@ -70,6 +70,15 @@ async def queue_finding_repair(
     try:
         async with db.begin_nested():
             if existing is None:
+                from orion_api.services.billing_service import reserve_workflow_quota
+
+                await reserve_workflow_quota(
+                    db,
+                    workspace_id=repo.workspace_id,
+                    reference_type="task",
+                    reference_id=task_id,
+                    idempotency_key=f"task:{task_id}",
+                )
                 db.add(Task(id=task_id, workspace_id=repo.workspace_id, repo_id=repo.id,
                             workflow_type=WorkflowType.SECURITY_REMEDIATION.value, source_kind="vulnerability",
                             source_id=finding.id, semantic_key=key, objective=f"Review and repair {finding.title} in {finding.file_path}",

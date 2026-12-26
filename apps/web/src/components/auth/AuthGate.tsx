@@ -23,6 +23,7 @@ import {
   startDesktopOAuthPairing,
 } from "../../lib/desktop-pairing";
 import { Sidebar } from "../layout/sidebar";
+import { ConversationSearch } from "../search/ConversationSearch";
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const {
@@ -166,6 +167,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
         style={{ backgroundColor: "var(--orion-bg)", color: "var(--orion-text)" }}
       >
         <Sidebar />
+        <ConversationSearch />
         <main
           className="flex-1 flex flex-col h-full min-w-0 overflow-hidden"
           style={{ backgroundColor: "var(--orion-bg)" }}

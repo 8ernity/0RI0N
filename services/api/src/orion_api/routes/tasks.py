@@ -161,6 +161,18 @@ async def create_task(
     task_id = str(uuid4())
     run_id = str(uuid4())
 
+    # Reserve one unit of plan/credit/overage workflow quota atomically with task creation.
+    from orion_api.services.billing_service import reserve_workflow_quota
+
+    await reserve_workflow_quota(
+        db,
+        workspace_id=repo.workspace_id,
+        user_id=current_user.id,
+        reference_type="task",
+        reference_id=task_id,
+        idempotency_key=f"task:{task_id}",
+    )
+
     new_task = Task(
         id=task_id,
         workspace_id=repo.workspace_id,
@@ -390,6 +402,15 @@ async def cancel_task(
     for r in active_runs:
         r.status = RunStatus.CANCELLED.value
         r.finished_at = datetime.utcnow()
+
+    from orion_api.services.billing_service import release_reservations_for_reference
+
+    await release_reservations_for_reference(
+        db,
+        reference_type="task",
+        reference_id=str(task_id),
+        reason="task_cancelled",
+    )
 
     await db.commit()
     return {"status": "cancelled", "task_id": str(task_id)}

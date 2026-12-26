@@ -226,6 +226,16 @@ export interface SessionSummary {
   updated_at: string;
 }
 
+export interface SessionSearchHit {
+  session_id: string;
+  title: string;
+  repo_full_name?: string | null;
+  match: "title" | "message";
+  snippet: string;
+  message_role?: string | null;
+  updated_at: string;
+}
+
 export interface SessionHandoffPreview {
   done: string;
   next_steps: string;

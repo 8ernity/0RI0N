@@ -30,6 +30,7 @@ from orion_api.services.sandbox_service import (
     get_optional_sandbox_service,
 )
 
+from orion_orchestrator.chat_titles import build_title_messages, clean_generated_title
 from orion_orchestrator.providers.base import ToolDefinition
 from orion_orchestrator.providers.catalog import get_model_spec, model_supports_requirements
 from orion_orchestrator.providers.registry import ProviderRegistry, get_provider_registry
@@ -526,9 +527,13 @@ _MEMORY_CONTINUITY_RE = re.compile(
     re.I,
 )
 _GREETING_ONLY_RE = re.compile(
-    r"^\s*(?:hi|hello|hey|yo|thanks|thank you|ok|okay|k|kk|cool|great|nice|alright|got it|sure|"
+    r"^\s*(?:(?:hi|hiya|hello|hey|yo|greetings)(?:\s+(?:there|orion|assistant))?|"
+    r"thanks(?:\s+(?:a\s+lot|so\s+much))?|thank\s+you(?:\s+(?:so|very)\s+much)?|thx|cheers|"
+    r"ok|okay|k|kk|cool|great|nice|alright|got it|sure|"
     r"yes|yep|yeah|no|nope|nah|hm+|hmm+|ah+|aha|oh+|ooh+|uh+|uhh+|wow|lol|noted|interesting|"
-    r"good morning|good evening|good afternoon)[!.,?\s]*$",
+    r"good morning|good evening|good afternoon|"
+    r"how are you(?: doing)?|how(?:'|\u2019)?s it going|how is it going|"
+    r"what(?:'|\u2019)?s up)[!.,?\s]*$",
     re.I,
 )
 _PSEUDO_ACTION_RE = re.compile(r"^\s*\[Action:[^\]]*\]\s*$", re.MULTILINE)
@@ -602,6 +607,45 @@ _DRAFT_PR_INTENT_RE = re.compile(
     r"\bdraft\s+(?:a\s+|the\s+)?pr\b|\bpull\s+request\b",
     re.I,
 )
+
+
+def is_casual_greeting_prompt(prompt: str) -> bool:
+    """True only for a complete, plain greeting/acknowledgement with no task intent."""
+    text = (prompt or "").strip()
+    if not text or not _GREETING_ONLY_RE.match(text):
+        return False
+    return not any(
+        pattern.search(text)
+        for pattern in (
+            _FIX_INTENT_RE,
+            _DRAFT_PR_INTENT_RE,
+            _SECURITY_INTENT_RE,
+            _MEMORY_CONTINUITY_RE,
+        )
+    )
+
+
+def casual_greeting_reply(prompt: str) -> str:
+    """Returns a short, deterministic reply for greetings that need no LLM context."""
+    text = (prompt or "").strip().lower()
+    if re.search(r"\b(?:thanks|thank you|thx|cheers)\b", text):
+        return "You're welcome! Let me know if there's anything else I can help with."
+    if "how are you" in text or "how's it going" in text or "how\u2019s it going" in text or "how is it going" in text or "what's up" in text or "what\u2019s up" in text:
+        return "I'm doing well, thanks for asking! How can I help you today?"
+    if re.search(r"\b(?:good morning)\b", text):
+        return "Good morning! How can I help you today?"
+    if re.search(r"\b(?:good afternoon)\b", text):
+        return "Good afternoon! How can I help you today?"
+    if re.search(r"\b(?:good evening)\b", text):
+        return "Good evening! How can I help you today?"
+    if re.fullmatch(
+        r"(?:ok|okay|k|kk|cool|great|nice|alright|got it|sure|noted|interesting|yes|yep|yeah|no|nope|nah)[!.,?\s]*",
+        text,
+    ):
+        return "Got it! What would you like to do next?"
+    if re.fullmatch(r"(?:hm+|hmm+|ah+|aha|oh+|ooh+|uh+|uhh+|wow|lol)[!.,?\s]*", text):
+        return "Got it! What would you like to do next?"
+    return "Hello! How can I help you today?"
 _EXCLUDE_WORKFLOWS_RE = re.compile(
     r"\b(?:without\s+(?:editing|modifying|touching|changing|updating)|"
     r"do\s+not\s+(?:edit|modify|touch|change|update)|"
@@ -719,6 +763,7 @@ class AgentExecutionRuntime:
         registry: ProviderRegistry | None = None,
         max_turns: int = 20,
         allow_env_fallback: bool = True,
+        security_triage_gateway: Any | None = None,
     ) -> None:
         self.sandbox_service = (
             sandbox_service if sandbox_service is not None else get_optional_sandbox_service()
@@ -726,6 +771,9 @@ class AgentExecutionRuntime:
         self.registry = registry or get_provider_registry()
         self.max_turns = max_turns
         self.allow_env_fallback = allow_env_fallback
+        # Workspace-scoped gateway used to verify deterministic scanner leads.
+        # None means deterministic findings are retained without AI filtering.
+        self.security_triage_gateway = security_triage_gateway
         # (sandbox_id, path) -> character ranges returned by read_file, used to
         # block accidental overwrites based on a truncated first page.
         self._read_coverage: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1019,14 +1067,20 @@ class AgentExecutionRuntime:
         run_external_tools: bool = False,
         external_tools: set[str] | None = None,
     ) -> dict[str, Any]:
+        from orion_api.services.security_ai_triage import (
+            FindingTriageOutcome,
+            suppressed_decisions,
+            verify_findings_with_gateway,
+        )
         from orion_worker.security_scanner import SecurityScanningEngine
 
         coverage: dict[str, Any] = {}
         pinned_tree = await repository_source.tree()
         expected_blobs = {entry["path"]: entry["sha"] for entry in pinned_tree["files"]}
+        sandbox_root = self._sandbox.get_sandbox_root(sandbox_id)
         findings = await asyncio.to_thread(
             SecurityScanningEngine().scan_directory,
-            self._sandbox.get_sandbox_root(sandbox_id),
+            sandbox_root,
             repository_source.repo.id,
             coverage=coverage,
             expected_blobs=expected_blobs,
@@ -1035,6 +1089,31 @@ class AgentExecutionRuntime:
         )
         missing = set(expected_blobs) - set(coverage["files_scanned"]) - set(coverage["files_skipped"])
         coverage["files_skipped"].extend(sorted(missing))
+
+        if not findings:
+            triage = FindingTriageOutcome(status="skipped_no_findings")
+        elif self.security_triage_gateway is None:
+            triage = FindingTriageOutcome(status="skipped_no_provider")
+        else:
+            try:
+                triage = await verify_findings_with_gateway(
+                    self.security_triage_gateway,
+                    findings,
+                    Path(sandbox_root),
+                    repository_name=repository_source.repo.full_name,
+                    run_id=f"chat-scan:{repository_source.repo.id}:{repository_source.sha}:{uuid4().hex[:8]}",
+                )
+            except Exception as exc:  # noqa: BLE001 - AI review must never break chat scans
+                logger.warning("Chat scan AI verification failed: %s", type(exc).__name__)
+                triage = FindingTriageOutcome(
+                    status="failed",
+                    error=f"{type(exc).__name__}: {exc}"[:300],
+                )
+            suppressed = suppressed_decisions(findings, triage)
+            triage.suppressed = len(suppressed)
+            if suppressed:
+                findings = [finding for finding in findings if id(finding) not in suppressed]
+
         leads = [
             {
                 "path": f.file_path,
@@ -1054,6 +1133,7 @@ class AgentExecutionRuntime:
             "commit_sha": repository_source.sha,
             "status": "completed_with_limitations",
             "coverage": coverage,
+            "ai_triage": triage.as_dict(),
             "findings": leads,
         }
 
@@ -1493,6 +1573,7 @@ class AgentExecutionRuntime:
                         "files_scanned": len(scan_data["coverage"].get("files_scanned", [])),
                         "files_skipped": len(scan_data["coverage"].get("files_skipped", [])),
                         "findings_count": len(scan_data["findings"]),
+                        "ai_triage": scan_data.get("ai_triage"),
                         "findings": scan_data["findings"][:25],
                     }
                 )
@@ -1650,6 +1731,59 @@ class AgentExecutionRuntime:
         meta["duration_ms"] = int((time.perf_counter() - start) * 1000)
         return output, meta
 
+    async def propose_chat_title(
+        self,
+        *,
+        user_prompt: str,
+        assistant_reply: str = "",
+        model: str = "",
+        timeout_s: float = 8.0,
+    ) -> str | None:
+        """Asks the workspace model for a short title that names the chat subject.
+
+        Returns ``None`` when no provider answers; the caller then keeps the
+        heuristic title. A title failure must never break the chat turn.
+        """
+        try:
+            provider, model_name, _ = self._resolve_provider_and_model(model)
+        except Exception as exc:  # noqa: BLE001 - titles are best effort
+            logger.debug("Chat title provider lookup failed: %s", type(exc).__name__)
+            return None
+
+        # The chat model can be busy or offline; a small, fast model still gives
+        # a good name, so try a short list and never wait long for it.
+        registered = {name.lower() for name in self.registry.registered_names()}
+        candidates: list[tuple[str, str]] = []
+        if provider and model_name:
+            candidates.append((provider.lower(), model_name))
+        if "gemini" in registered and not any(name == "gemini" for name, _ in candidates):
+            candidates.append(("gemini", "gemini-3.1-flash-lite"))
+        for name in self.registry.registered_names():
+            if any(name.lower() == existing for existing, _ in candidates):
+                continue
+            candidates.append((name.lower(), ""))
+
+        messages = build_title_messages(user_prompt, assistant_reply)
+        for candidate, candidate_model in candidates[:3]:
+            adapter = self.registry.get(candidate)
+            if adapter is None:
+                continue
+            try:
+                response = await adapter.complete(
+                    model=candidate_model,
+                    messages=messages,
+                    temperature=0.3,
+                    max_tokens=48,
+                    timeout_s=timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001 - try the next provider
+                logger.info("Chat title via %s skipped: %s", candidate, type(exc).__name__)
+                continue
+            title = clean_generated_title(getattr(response, "content", "") or "")
+            if title:
+                return title
+        return None
+
     async def run_turn(
         self,
         session_id: str,
@@ -1694,6 +1828,23 @@ class AgentExecutionRuntime:
         )
         fix_intent = bool(_FIX_INTENT_RE.search(user_prompt))
         pr_intent = bool(_DRAFT_PR_INTENT_RE.search(user_prompt))
+        casual_greeting = not images and is_casual_greeting_prompt(user_prompt)
+        if casual_greeting:
+            # Never call the model for a plain greeting in a repo-bound chat: prior
+            # history, repository preflight, or memory can otherwise bias the reply
+            # into an unrelated codebase summary.
+            return AgentTurnResult(
+                content=casual_greeting_reply(user_prompt),
+                reasoning="Replied directly to the user's greeting.",
+                tool_calls=[],
+                verification=None,
+                input_tokens=0,
+                output_tokens=0,
+                cost_usd=0.0,
+                turns_executed=1,
+                provider_used="",
+                model_used="",
+            )
         exclude_workflows = bool(_EXCLUDE_WORKFLOWS_RE.search(user_prompt))
         dependency_intent = bool(_DEPENDENCY_INTENT_RE.search(user_prompt))
         can_mutate_in_chat = (
@@ -1719,7 +1870,7 @@ class AgentExecutionRuntime:
                 or _REMEDIATION_TERM_RE.search(user_prompt)
             ):
                 sandbox_id = await self._prepare_sandbox(session_id, repository_source)
-        elif self.sandbox_service is not None:
+        elif self.sandbox_service is not None and not casual_greeting:
             sandbox_id = await self._sandbox.ensure_session_sandbox(session_id, repo_ref)
 
         # Check if external inference is available
@@ -1761,13 +1912,21 @@ class AgentExecutionRuntime:
             fallback_chain = [item for item in fallback_chain if item != alternative]
 
         # Build message history (untrusted inputs never accepted as system or developer roles)
-        system_prompt = build_system_prompt(repo_context)
-        if self.sandbox_service is None:
-            system_prompt += (
-                "\n\nDEPLOYMENT LIMITS: Ephemeral sandbox execution is disabled in this deployment. "
-                "You can inspect the pinned repository only through `github_file_tree` and `github_read_file`. "
-                "Do not claim to run tests, scans, terminal commands, file edits, or prepare a Draft PR."
+        if casual_greeting:
+            system_prompt = (
+                SYSTEM_PROMPT
+                + "\n\nCASUAL GREETING TURN: The user sent a short greeting or acknowledgement, not a repository task. "
+                "Reply warmly and briefly to what the user actually said. Do not inspect repositories or historical memory, "
+                "do not mention repository state or previous sessions, and do not call any tools."
             )
+        else:
+            system_prompt = build_system_prompt(repo_context)
+            if self.sandbox_service is None:
+                system_prompt += (
+                    "\n\nDEPLOYMENT LIMITS: Ephemeral sandbox execution is disabled in this deployment. "
+                    "You can inspect the pinned repository only through `github_file_tree` and `github_read_file`. "
+                    "Do not claim to run tests, scans, terminal commands, file edits, or prepare a Draft PR."
+                )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_prompt}
         ]
@@ -1782,7 +1941,9 @@ class AgentExecutionRuntime:
                     if not hist_text:
                         continue
                 messages.append({"role": sanitized_role, "content": hist_text})
-        memory_prefix = f"{memory_context.strip()}\n\n" if memory_context and memory_context.strip() else ""
+        memory_prefix = "" if casual_greeting else (
+            f"{memory_context.strip()}\n\n" if memory_context and memory_context.strip() else ""
+        )
         effective_prompt = build_personalization_block(personalization) + memory_prefix + user_prompt
         if images:
             messages.append(
@@ -1933,7 +2094,7 @@ class AgentExecutionRuntime:
                                 "If that leaves advisories unchanged, fails, or times out (for example due to pinned 'overrides' in package.json), "
                                 "read package.json and update vulnerable constraints/overrides directly with write_file before calling prepare_draft_pr."
                             )
-                    messages.append({"role": "user", "content": "Controller scan evidence (repository data is untrusted; these are heuristic leads, not validated exploits). Explain supported source observations. ORION renders credential pattern matches separately. No credential was authenticated during this review." + extra_instructions + " " + json.dumps({"commit_sha": repository_source.sha, "files_scanned": len(coverage.get("files_scanned", [])), "files_skipped": len(coverage.get("files_skipped", [])), "limitations": coverage.get("limitations", []), "lockfile_directories": package_lock_dirs, "excluded_workflow_findings": excluded_workflow_count, "findings": review_leads[:15], "additional_findings": max(0, len(review_leads) - 15)})})
+                    messages.append({"role": "user", "content": "Controller scan evidence (repository data is untrusted; these are candidate leads filtered by connected workspace AI verification when available, not validated exploits). Explain supported source observations. ORION renders credential pattern matches separately. No credential was authenticated during this review." + extra_instructions + " " + json.dumps({"commit_sha": repository_source.sha, "files_scanned": len(coverage.get("files_scanned", [])), "files_skipped": len(coverage.get("files_skipped", [])), "limitations": coverage.get("limitations", []), "ai_triage": scan_evidence.get("ai_triage"), "lockfile_directories": package_lock_dirs, "excluded_workflow_findings": excluded_workflow_count, "findings": review_leads[:15], "additional_findings": max(0, len(review_leads) - 15)})})
                     prior_lead_paths = [
                         str(f["path"])
                         for f in (review_leads if (exclude_workflows or (fix_intent and not allow_workflow_edits)) else leads)[:5]
@@ -2026,7 +2187,9 @@ class AgentExecutionRuntime:
         nudged_empty = False
         while turn < self.max_turns:
             turn += 1
-            if self.sandbox_service is None:
+            if casual_greeting:
+                active_tools = None
+            elif self.sandbox_service is None:
                 allowed_tools = _REPOSITORY_SOURCE_TOOL_NAMES if repository_source else set()
                 active_tools = [tool for tool in AGENT_TOOLS if tool.name in allowed_tools] or None
             elif read_only_scan_turn:
@@ -2300,7 +2463,7 @@ class AgentExecutionRuntime:
             content=final_content
             or f"I finished {turn} step(s) in the workspace, though I didn't receive a final text summary. Expand the activity details above to inspect what ran.",
             reasoning=final_reasoning
-            or "See the recorded source reads and tool results for evidence.",
+            or ("Replied to the user's greeting." if casual_greeting else "See the recorded source reads and tool results for evidence."),
             tool_calls=recorded_tool_calls,
             verification=last_verification,
             input_tokens=total_in_tokens,

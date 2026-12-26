@@ -28,6 +28,7 @@ dependencies = [
     "pystray>=0.19.5; sys_platform == 'win32'",
     "pillow>=10.0.0; sys_platform == 'win32'",
     "geniffy==0.8.0",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

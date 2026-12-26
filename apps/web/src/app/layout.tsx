@@ -3,6 +3,7 @@ import "./globals.css";
 import { AuthProvider } from "../components/auth/AuthProvider";
 import { AuthGate } from "../components/auth/AuthGate";
 import { ThemeProvider } from "../components/theme/ThemeProvider";
+import { DraggableMascot } from "../components/mascot/DraggableMascot";
 
 export const metadata = {
   title: "ORION — Autonomous AI Software Engineering Platform",
@@ -49,6 +50,7 @@ export default function RootLayout({
         <AuthProvider>
           <ThemeProvider>
             <AuthGate>{children}</AuthGate>
+            <DraggableMascot />
           </ThemeProvider>
         </AuthProvider>
       </body>

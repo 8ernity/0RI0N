@@ -113,6 +113,33 @@ body {
   color: var(--orion-text-secondary);
 }
 
+/* Tab panel and expandable row motion (billing) */
+@keyframes orion-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.orion-tab-panel {
+  animation: orion-fade-up 160ms ease-out;
+}
+
+.orion-reveal {
+  animation: orion-fade-up 120ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orion-tab-panel,
+  .orion-reveal {
+    animation: none;
+  }
+}
+
 /* Subtle scrollbars matching desktop design */
 ::-webkit-scrollbar {
   width: 6px;

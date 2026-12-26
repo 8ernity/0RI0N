@@ -189,6 +189,7 @@ _SYNTHETIC_MARKERS = (
     "<password>",
     "<host>",
     "://u:p@",
+    "user:password@",
     ".internal:",
     "dpg-example",
 )

@@ -61,6 +61,23 @@ function formatTime(value?: string | null): string {
   return Number.isNaN(dt.getTime()) ? value : dt.toLocaleString();
 }
 
+function formatAgentStatus(status: string): string {
+  switch (status) {
+    case "connected":
+      return "Connected";
+    case "user_action_required":
+      return "User action required";
+    case "blocked_by_external_configuration":
+      return "Blocked externally";
+    case "degraded":
+      return "Degraded";
+    case "disabled":
+      return "Disabled";
+    default:
+      return status ? status.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()) : "Unknown";
+  }
+}
+
 function formatAuditOperation(op: string, status: string): string {
   switch (op) {
     case "memory.briefing.retrieved":
@@ -255,8 +272,22 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
         if (mounted && Array.isArray(repoList)) {
           setRepos(repoList);
           if (repoList.length > 0) {
-            defaultRepo = repoList[0].id;
-            defaultWs = repoList[0].workspace_id || "";
+            let preferredId = "";
+            try {
+              preferredId =
+                localStorage.getItem("orion_memory_selected_repo_id") ||
+                localStorage.getItem("orion_active_repo_id") ||
+                "";
+            } catch {
+              preferredId = "";
+            }
+            const preferred =
+              repoList.find((r) => r.id === preferredId) ||
+              // Prefer ORION's primary project repository over whichever repo was enrolled first.
+              repoList.find((r) => r.id === "31ff31c9-4341-44d0-bd9c-22b78d020481") ||
+              repoList[0];
+            defaultRepo = preferred.id;
+            defaultWs = preferred.workspace_id || "";
             setRepoId(defaultRepo);
             if (defaultWs) setWorkspaceId(defaultWs);
           } else {
@@ -790,19 +821,27 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
           {statusData?.interoperability && statusData.interoperability.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               <span style={{ color: "var(--orion-text-muted)" }}>Agent interoperability:</span>
-              {statusData.interoperability.map((a) => (
-                <span
-                  key={a.agent}
-                  title={a.detail}
-                  className="rounded px-2 py-0.5 font-mono"
-                  style={{
-                    backgroundColor: a.verified ? "rgba(76, 175, 116, 0.15)" : "rgba(230, 162, 60, 0.15)",
-                    color: a.verified ? "#4CAF74" : "#E6A23C",
-                  }}
-                >
-                  {a.agent}: {a.status}
-                </span>
-              ))}
+              {statusData.interoperability.map((a) => {
+                const blocked = a.status === "blocked_by_external_configuration";
+                const dot = a.verified ? "#4CAF74" : blocked ? "#D96B6B" : "#E6A23C";
+                return (
+                  <span
+                    key={a.agent}
+                    title={a.detail}
+                    className="rounded px-2 py-0.5 font-mono"
+                    style={{
+                      backgroundColor: a.verified
+                        ? "rgba(76, 175, 116, 0.15)"
+                        : blocked
+                          ? "rgba(217, 107, 107, 0.15)"
+                          : "rgba(230, 162, 60, 0.15)",
+                      color: dot,
+                    }}
+                  >
+                    {a.agent}: {formatAgentStatus(a.status)}
+                  </span>
+                );
+              })}
             </div>
           )}
         </div>
@@ -819,6 +858,11 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
                 const matched = repos.find((r) => r.id === nextRepo);
                 const nextWs = matched?.workspace_id || workspaceId;
                 setRepoId(nextRepo);
+                try {
+                  localStorage.setItem("orion_memory_selected_repo_id", nextRepo);
+                } catch {
+                  // Ignore storage errors
+                }
                 if (nextWs) setWorkspaceId(nextWs);
                 void loadOverview(nextWs || undefined, nextRepo || undefined);
                 if (activeScope === "repository") {
@@ -835,11 +879,14 @@ export function MemorySettings({ highlightId }: { highlightId?: string | null })
               {repos.length === 0 ? (
                 <option value="">No enrolled repository selected</option>
               ) : (
-                repos.map((repo) => (
-                  <option key={repo.id} value={repo.id}>
-                    {repo.full_name}
-                  </option>
-                ))
+                repos.map((repo) => {
+                  const hasDup = repos.filter((r) => r.full_name === repo.full_name).length > 1;
+                  return (
+                    <option key={repo.id} value={repo.id}>
+                      {hasDup ? `${repo.full_name} (${repo.id.slice(0, 8)})` : repo.full_name}
+                    </option>
+                  );
+                })
               )}
             </select>
           </div>

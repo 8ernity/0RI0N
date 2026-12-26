@@ -8,6 +8,7 @@ import {
   Activity,
   ChevronDown,
   ChevronRight,
+  CircleQuestionMark,
   Folder,
   FolderGit2,
   GitPullRequest,
@@ -23,13 +24,16 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Sparkles,
   SquarePen,
   Trash2,
+  User,
   Workflow,
   X,
 } from "lucide-react";
 import { api } from "../../lib/api-client";
 import { syncDesktopTraySessions } from "../../lib/desktop-bridge";
+import { setMascotVisible, useMascotVisible } from "../mascot/DraggableMascot";
 import { RepositorySummary, SessionSummary } from "../../types/contracts";
 import { useAuth } from "../auth/AuthProvider";
 import { UserAvatar } from "../common/UserAvatar";
@@ -43,6 +47,7 @@ export function Sidebar() {
   const pathname = usePathname();
   const router = useRouter();
   const { user, openAuthModal, signOut } = useAuth();
+  const mascotVisible = useMascotVisible();
   const { preferences } = useSettingsTheme();
 
   const [collapsed, setCollapsed] = useState<boolean>(false);
@@ -55,9 +60,9 @@ export function Sidebar() {
   });
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [repos, setRepos] = useState<RepositorySummary[]>([]);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [isSearching, setIsSearching] = useState(false);
   const [showWorkspaceMenu, setShowWorkspaceMenu] = useState(false);
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [showHelpModal, setShowHelpModal] = useState(false);
   const [showAllRepos, setShowAllRepos] = useState(false);
   const [openSessionMenuId, setOpenSessionMenuId] = useState<string | null>(null);
   const [sandboxStatus, setSandboxStatus] = useState<{
@@ -162,25 +167,9 @@ export function Sidebar() {
         return next;
       });
     };
-    const handleOpenSearch = () => {
-      const settingsSearch = document.querySelector<HTMLInputElement>('input[placeholder="Search settings..."]');
-      if (settingsSearch) {
-        settingsSearch.focus();
-        return;
-      }
-      setCollapsed(false);
-      try {
-        sessionStorage.setItem("orion_sidebar_collapsed", "false");
-      } catch {
-        // Ignore storage access errors
-      }
-      setIsSearching(true);
-    };
     window.addEventListener("orion:toggle-sidebar", handleToggle);
-    window.addEventListener("orion:open-search", handleOpenSearch);
     return () => {
       window.removeEventListener("orion:toggle-sidebar", handleToggle);
-      window.removeEventListener("orion:open-search", handleOpenSearch);
     };
   }, []);
 
@@ -264,11 +253,46 @@ export function Sidebar() {
 
   useEffect(() => {
     const handleRefresh = () => void loadData();
-    window.addEventListener("orion:session-created", handleRefresh);
+    const handleSessionCreated = (e: Event) => {
+      const detail = (e as CustomEvent<Partial<SessionSummary> & { optimistic?: boolean }>).detail;
+      if (detail?.id) {
+        setSessions((prev) => {
+          const filtered = prev.filter((item) => item.id !== detail.id);
+          const merged: SessionSummary = {
+            id: detail.id as string,
+            workspace_id: detail.workspace_id || "",
+            repo_id: detail.repo_id ?? null,
+            title: detail.title || "New chat",
+            status: detail.status || "active",
+            mode: detail.mode || "interactive",
+            model: detail.model || "",
+            created_at: detail.created_at || new Date().toISOString(),
+            updated_at: detail.updated_at || new Date().toISOString(),
+            ...detail,
+          } as SessionSummary;
+          return [merged, ...filtered];
+        });
+        if (detail.optimistic) {
+          setActiveSessionId(detail.id);
+          return;
+        }
+      }
+      void loadData();
+    };
+    const handleSessionCreateFailed = (e: Event) => {
+      const id = (e as CustomEvent<{ id?: string }>).detail?.id;
+      if (!id) return;
+      setSessions((prev) => prev.filter((item) => item.id !== id));
+      setActiveSessionId((prev) => (prev === id ? null : prev));
+    };
+
+    window.addEventListener("orion:session-created", handleSessionCreated);
+    window.addEventListener("orion:session-create-failed", handleSessionCreateFailed);
     window.addEventListener("orion:new-task", handleRefresh);
     window.addEventListener("orion:sessions-changed", handleRefresh);
     return () => {
-      window.removeEventListener("orion:session-created", handleRefresh);
+      window.removeEventListener("orion:session-created", handleSessionCreated);
+      window.removeEventListener("orion:session-create-failed", handleSessionCreateFailed);
       window.removeEventListener("orion:new-task", handleRefresh);
       window.removeEventListener("orion:sessions-changed", handleRefresh);
     };
@@ -284,27 +308,9 @@ export function Sidebar() {
     void syncDesktopTraySessions(recentItems);
   }, [sessions, repos]);
 
-  const filteredSessions = useMemo(
-    () =>
-      sessions.filter((s) =>
-        s.title.toLowerCase().includes(searchQuery.trim().toLowerCase())
-      ),
-    [sessions, searchQuery]
-  );
-
-  const filteredRepos = useMemo(
-    () =>
-      repos.filter(
-        (r) =>
-          r.full_name.toLowerCase().includes(searchQuery.trim().toLowerCase()) ||
-          (r.default_branch || "").toLowerCase().includes(searchQuery.trim().toLowerCase())
-      ),
-    [repos, searchQuery]
-  );
-
   const workspaceGroups = useMemo(() => {
     const map = new Map<string, { label: string; items: RepositorySummary[] }>();
-    const visibleRepos = showAllRepos ? filteredRepos : filteredRepos.slice(0, 6);
+    const visibleRepos = showAllRepos ? repos : repos.slice(0, 6);
     for (const repo of visibleRepos) {
       const ws = user?.workspaces?.find((w) => w.workspace_id === repo.workspace_id);
       const label = ws?.workspace_name || "Connected";
@@ -316,7 +322,7 @@ export function Sidebar() {
       }
     }
     return Array.from(map.values());
-  }, [filteredRepos, showAllRepos, user]);
+  }, [repos, showAllRepos, user]);
 
   const isSettingsActive = pathname.startsWith("/settings");
   const hideSecondarySidebar = isSettingsActive;
@@ -361,6 +367,18 @@ export function Sidebar() {
       );
     }
     router.push(`/settings?section=${section}`);
+  };
+
+  const openHelp = () => {
+    if (typeof window !== "undefined") {
+      const isDesktop =
+        "__TAURI_INTERNALS__" in window || Boolean(window.__ORION_DESKTOP_BRIDGE__);
+      if (isDesktop) {
+        window.dispatchEvent(new CustomEvent("orion:open-docs"));
+        return;
+      }
+    }
+    setShowHelpModal(true);
   };
 
   const handleHomeOrLogoClick = (e: React.MouseEvent) => {
@@ -502,7 +520,14 @@ export function Sidebar() {
           <div className="relative">
             <button
               type="button"
-              onClick={() => (user ? setShowWorkspaceMenu((v) => !v) : openAuthModal())}
+              onClick={() => {
+                if (!user) {
+                  openAuthModal();
+                  return;
+                }
+                setShowProfileMenu((v) => !v);
+                setShowWorkspaceMenu(false);
+              }}
               className="flex h-8 w-8 items-center justify-center rounded-full border text-[11px] font-medium transition hover:ring-2 hover:ring-[var(--orion-accent)] overflow-hidden cursor-pointer focus:outline-none focus-visible:ring-2"
               style={{
                 backgroundColor: "var(--orion-surface)",
@@ -511,6 +536,8 @@ export function Sidebar() {
               }}
               title={user ? `${user.display_name} (${user.email || "Online"})` : "Sign In"}
               aria-label="Account menu"
+              aria-haspopup="menu"
+              aria-expanded={showProfileMenu}
             >
               <UserAvatar
                 src={user?.avatar_url}
@@ -524,6 +551,145 @@ export function Sidebar() {
                 user ? "bg-[#4CAF74]" : "bg-[#888888]"
               }`}
             />
+
+            {showProfileMenu && (
+              <div
+                role="menu"
+                aria-label="Account"
+                className="absolute bottom-0 left-full ml-3 w-64 rounded-xl border py-1.5 text-[12.5px] shadow-2xl z-[60]"
+                style={{
+                  backgroundColor: "var(--orion-surface)",
+                  borderColor: "var(--orion-border)",
+                  color: "var(--orion-text)",
+                }}
+                onClick={() => setShowProfileMenu(false)}
+              >
+                {user ? (
+                  <>
+                    <div className="px-3 py-2 border-b" style={{ borderColor: "var(--orion-border)" }}>
+                      <div className="font-semibold truncate">{user.display_name}</div>
+                      <div className="text-[11px] truncate" style={{ color: "var(--orion-text-secondary)" }}>
+                        {user.email || "Authenticated User"}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openSettingsWorkspace("profile")}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      <User className="h-3.5 w-3.5 shrink-0" />
+                      <span>Profile</span>
+                    </button>
+
+                    <Link
+                      href="/billing"
+                      role="menuitem"
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                      style={{ color: "var(--orion-accent)" }}
+                    >
+                      <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                      <span className="font-medium">Upgrade for Higher limits</span>
+                    </Link>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={openHelp}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      <CircleQuestionMark className="h-3.5 w-3.5 shrink-0" />
+                      <span>Help</span>
+                    </button>
+
+                    <div
+                      className="px-3 pt-2 pb-1 text-[11px] font-medium"
+                      style={{ color: "var(--orion-text-secondary)" }}
+                    >
+                      Workspaces
+                    </div>
+                    {user.workspaces.map((ws) => (
+                      <div
+                        key={ws.workspace_id}
+                        className="flex items-center justify-between px-3 py-1.5 hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                      >
+                        <span className="truncate">{ws.workspace_name}</span>
+                        <span className="text-[11px] text-[#4CAF74] uppercase">{ws.role}</span>
+                      </div>
+                    ))}
+                    <div className="my-1 border-t" style={{ borderColor: "var(--orion-border)" }} />
+                    <Link
+                      href="/integrations"
+                      role="menuitem"
+                      className="flex w-full items-center px-3 py-1.5 hover:bg-[var(--orion-surface-hover)]"
+                    >
+                      Integrations &amp; Credentials
+                    </Link>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => openSettingsWorkspace("general")}
+                      className="flex w-full items-center px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      Settings
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => setMascotVisible(!mascotVisible)}
+                      className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      <span>{mascotVisible ? "Hide Mascot" : "Show Mascot"}</span>
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{
+                          backgroundColor: mascotVisible ? "#4CAF74" : "var(--orion-text-secondary)",
+                        }}
+                      />
+                    </button>
+                    <div className="my-1 border-t" style={{ borderColor: "var(--orion-border)" }} />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => void signOut()}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-[#D96B6B] hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      <LogOut className="h-3.5 w-3.5" />
+                      <span>Sign Out</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <div className="px-3 py-2 border-b" style={{ borderColor: "var(--orion-border)" }}>
+                      <div className="font-medium">Not Signed In</div>
+                      <div className="text-[11px]" style={{ color: "var(--orion-text-secondary)" }}>
+                        Sign in to access your workspaces
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={openAuthModal}
+                      className="flex w-full items-center gap-2 px-3 py-2 text-[#4CAF74] font-medium hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      <LogIn className="h-3.5 w-3.5" />
+                      <span>Sign In</span>
+                    </button>
+                    <div className="my-1 border-t" style={{ borderColor: "var(--orion-border)" }} />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={openHelp}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                    >
+                      <CircleQuestionMark className="h-3.5 w-3.5 shrink-0" />
+                      <span>Help</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </aside>
@@ -550,7 +716,10 @@ export function Sidebar() {
             <div className="relative min-w-0">
               <button
                 type="button"
-                onClick={() => setShowWorkspaceMenu((v) => !v)}
+                onClick={() => {
+                  setShowWorkspaceMenu((v) => !v);
+                  setShowProfileMenu(false);
+                }}
                 className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13.5px] font-semibold transition hover:bg-[var(--orion-surface-hover)] cursor-pointer focus:outline-none focus-visible:ring-2"
                 style={{ color: "var(--orion-text)" }}
               >
@@ -594,6 +763,19 @@ export function Sidebar() {
                         </div>
                       ))}
                       <div className="my-1 border-t" style={{ borderColor: "var(--orion-border)" }} />
+                      <button
+                        type="button"
+                        onClick={() => setMascotVisible(!mascotVisible)}
+                        className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                      >
+                        <span>{mascotVisible ? "Hide Mascot" : "Show Mascot"}</span>
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{
+                            backgroundColor: mascotVisible ? "#4CAF74" : "var(--orion-text-secondary)",
+                          }}
+                        />
+                      </button>
                       <button
                         type="button"
                         onClick={signOut}
@@ -642,14 +824,11 @@ export function Sidebar() {
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => setIsSearching((s) => !s)}
-                aria-label="Search conversations and repositories"
-                title="Search"
+                onClick={() => window.dispatchEvent(new CustomEvent("orion:open-search"))}
+                aria-label="Search all conversations"
+                title="Search conversations (Ctrl+K)"
                 className="flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-[var(--orion-surface-hover)] cursor-pointer"
-                style={{
-                  backgroundColor: isSearching ? "var(--orion-surface-selected)" : "transparent",
-                  color: isSearching ? "var(--orion-text)" : "var(--orion-text-secondary)",
-                }}
+                style={{ color: "var(--orion-text-secondary)" }}
               >
                 <Search className="h-4 w-4" />
               </button>
@@ -682,42 +861,6 @@ export function Sidebar() {
             </button>
           </div>
 
-          {/* Search Filter Input */}
-          {isSearching && (
-            <div className="px-3 pb-2 shrink-0">
-              <div className="relative flex items-center">
-                <Search
-                  className="pointer-events-none absolute left-2.5 h-3.5 w-3.5"
-                  style={{ color: "var(--orion-text-secondary)" }}
-                />
-                <input
-                  type="text"
-                  placeholder="Filter chats and repositories..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  autoFocus
-                  className="w-full rounded-lg border pl-8 pr-7 py-1.5 text-[12.5px] focus:outline-none focus:border-[var(--orion-text-secondary)]"
-                  style={{
-                    backgroundColor: "var(--orion-input)",
-                    borderColor: "var(--orion-border)",
-                    color: "var(--orion-text)",
-                  }}
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery("")}
-                    aria-label="Clear filter"
-                    className="absolute right-2 rounded p-0.5 hover:opacity-80 cursor-pointer"
-                    style={{ color: "var(--orion-text-secondary)" }}
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
           {/* Independently Scrollable Chat History & Repositories */}
           <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-5">
             {/* Conversations */}
@@ -731,12 +874,12 @@ export function Sidebar() {
               </div>
 
               <div className="space-y-0.5">
-                {filteredSessions.length === 0 ? (
+                {sessions.length === 0 ? (
                   <div className="px-2 py-3 text-[12.5px]" style={{ color: "var(--orion-text-secondary)" }}>
-                    {searchQuery ? "No matching conversations." : "No conversations yet."}
+                    No conversations yet.
                   </div>
                 ) : (
-                  filteredSessions.map((s) => {
+                  sessions.map((s) => {
                     const isCurrent = activeSessionId === s.id;
                     const menuOpen = openSessionMenuId === s.id;
                     return (
@@ -827,9 +970,9 @@ export function Sidebar() {
                 </Link>
               </div>
 
-              {filteredRepos.length === 0 ? (
+              {repos.length === 0 ? (
                 <div className="px-2 py-2 text-[12.5px]" style={{ color: "var(--orion-text-secondary)" }}>
-                  {searchQuery ? "No matching repositories." : "No repositories connected."}
+                  No repositories connected.
                 </div>
               ) : (
                 <div className="space-y-2.5">
@@ -872,7 +1015,7 @@ export function Sidebar() {
                       })}
                     </div>
                   ))}
-                  {filteredRepos.length > 6 && (
+                  {repos.length > 6 && (
                     <button
                       type="button"
                       onClick={() => setShowAllRepos((v) => !v)}
@@ -880,7 +1023,7 @@ export function Sidebar() {
                       style={{ color: "var(--orion-text-secondary)" }}
                     >
                       {showAllRepos ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                      <span>{showAllRepos ? "Show fewer" : `Show all (${filteredRepos.length})`}</span>
+                      <span>{showAllRepos ? "Show fewer" : `Show all (${repos.length})`}</span>
                     </button>
                   )}
                 </div>
@@ -918,6 +1061,70 @@ export function Sidebar() {
             />
           )}
         </aside>
+      )}
+
+      {showHelpModal && (
+        <div
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setShowHelpModal(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="ORION Help"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-2xl border p-6 shadow-2xl space-y-4"
+            style={{
+              backgroundColor: "var(--orion-surface)",
+              borderColor: "var(--orion-border)",
+              color: "var(--orion-text)",
+            }}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-[16px] font-semibold">ORION Workflow Guide</h2>
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(false)}
+                className="rounded-md p-1 hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                aria-label="Close Help dialog"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <ul className="space-y-2.5 text-[13px] leading-relaxed" style={{ color: "var(--orion-text-secondary)" }}>
+              <li>
+                <strong style={{ color: "var(--orion-text)" }}>Autonomous Chat:</strong> Repository Q&amp;A, read-only source inspection via GitHub installation tokens, sandboxed execution, and verified Draft PRs.
+              </li>
+              <li>
+                <strong style={{ color: "var(--orion-text)" }}>Security &amp; CI Monitor:</strong> Event-driven vulnerability scanning (SAST/SCA/Secrets), automated failure repair, and approval-gated Draft PRs.
+              </li>
+            </ul>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowHelpModal(false);
+                  openSettingsWorkspace("shortcuts");
+                }}
+                className="rounded-lg border px-3 py-1.5 text-[12.5px] font-medium hover:bg-[var(--orion-surface-hover)] cursor-pointer"
+                style={{ borderColor: "var(--orion-border)" }}
+              >
+                View Shortcuts
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowHelpModal(false)}
+                className="rounded-lg px-3.5 py-1.5 text-[12.5px] font-medium cursor-pointer"
+                style={{
+                  backgroundColor: "var(--orion-accent)",
+                  color: "var(--orion-accent-foreground)",
+                }}
+              >
+                Got it
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

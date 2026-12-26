@@ -249,6 +249,18 @@ export interface UsageSummary {
   measured_cost_usd: number;
   token_usage_tracked: boolean;
   budget_limit_usd?: number | null;
+  billing?: {
+    status: string;
+    payment_status: string;
+    plan_name: string;
+    billing_cycle: string;
+    credits_balance: number;
+    workflow_limit: number;
+    workflows_used: number;
+    overage_enabled: boolean;
+    monthly_spend_cap_cents: number;
+  } | null;
+  byok_ai_costs_separate?: boolean;
   notice: string;
 }
 

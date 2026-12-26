@@ -208,6 +208,30 @@ class Settings(BaseSettings):
     )
     geniffy_max_retries: int = Field(default=5, alias="GENIFFY_MAX_RETRIES")
 
+    # Subscription & Billing (prices live in the DB-backed pricing catalog; never in UI code)
+    stripe_secret_key: str | None = Field(default=None, alias="STRIPE_SECRET_KEY")
+    stripe_webhook_secret: str | None = Field(default=None, alias="STRIPE_WEBHOOK_SECRET")
+    stripe_api_base_url: str = Field(default="https://api.stripe.com", alias="STRIPE_API_BASE_URL")
+    billing_catalog_json: str | None = Field(default=None, alias="BILLING_CATALOG_JSON")
+    # Local signed-in test checkout is only available outside production and can be disabled.
+    billing_allow_local_checkout: bool = Field(
+        default=True, alias="BILLING_ALLOW_LOCAL_CHECKOUT"
+    )
+
+    def stripe_is_configured(self) -> bool:
+        """True only when Stripe has a secret key and webhook signing secret."""
+        return bool(
+            (self.stripe_secret_key or "").strip()
+            and (self.stripe_webhook_secret or "").strip()
+        )
+
+    def local_billing_enabled(self) -> bool:
+        """Local checkout is a development/test convenience, never enabled in production."""
+        return bool(
+            self.app_env in ("development", "test")
+            and self.billing_allow_local_checkout
+        )
+
     @field_validator("geniffy_environment")
     @classmethod
     def _check_geniffy_environment(cls, value: str) -> str:
@@ -307,6 +331,11 @@ class Settings(BaseSettings):
             if self.geniffy_enabled and not (self.geniffy_api_key or "").strip():
                 raise ValueError(
                     "CRITICAL: GENIFFY_API_KEY must be configured when GENIFFY_ENABLED=true in staging/production."
+                )
+            if self.stripe_secret_key and not (self.stripe_webhook_secret or "").strip():
+                raise ValueError(
+                    "CRITICAL: STRIPE_WEBHOOK_SECRET must be configured when Stripe billing is enabled "
+                    "in staging/production."
                 )
         return self
 

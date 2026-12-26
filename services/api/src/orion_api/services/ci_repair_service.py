@@ -107,6 +107,17 @@ async def create_ci_repair_task(
     if github_delivery_id:
         failure_context["github_delivery_id"] = github_delivery_id
 
+    from orion_api.services.billing_service import reserve_workflow_quota
+
+    await reserve_workflow_quota(
+        db,
+        workspace_id=repo.workspace_id,
+        user_id=created_by_user_id,
+        reference_type="task",
+        reference_id=task_id,
+        idempotency_key=f"task:{task_id}",
+    )
+
     new_task = Task(
         id=task_id,
         workspace_id=repo.workspace_id,

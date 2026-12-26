@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 
 from orion_memory.client import GeniffyMemoryClient
@@ -85,6 +86,10 @@ class MemoryService:
 
     async def usage(self) -> MemoryUsageSummary:
         return await self.client.get_usage()
+
+    async def detect_agent_provenance(self, *, space_id: str, agents: Iterable[str]) -> set[str]:
+        """Detects agents with real ``agent_source`` provenance in the shared space."""
+        return await self.client.detect_agent_provenance(space_id=space_id, agents=agents)
 
     async def _safe_timeline_digest(
         self,

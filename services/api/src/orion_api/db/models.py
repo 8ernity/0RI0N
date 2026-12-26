@@ -838,6 +838,231 @@ class MemorySyncEvent(Base):
     )
 
 
+class BillingCatalog(Base):
+    """Versioned, DB-backed pricing and resource catalog so prices change without code edits."""
+
+    __tablename__ = "billing_catalogs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default="default")
+    version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    config_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class BillingSubscription(Base):
+    """Workspace-scoped subscription, entitlements snapshot, pay-as-you-go settings, and status."""
+
+    __tablename__ = "billing_subscriptions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("workspaces.id", ondelete="CASCADE"), unique=True, nullable=False, index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    status: Mapped[str] = mapped_column(String(32), default="free", nullable=False, index=True)
+    plan_name: Mapped[str] = mapped_column(String(120), default="Free", nullable=False)
+    billing_cycle: Mapped[str] = mapped_column(String(16), default="monthly", nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    plan_config_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    recurring_price_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    annual_discount_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    included_repository_slots: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    monitoring_frequency: Mapped[str] = mapped_column(String(40), default="daily", nullable=False)
+    included_memory_agents: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    included_workflows: Mapped[int] = mapped_column(Integer, default=100, nullable=False)
+    included_team_seats: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    execution_infrastructure: Mapped[str] = mapped_column(String(40), default="local", nullable=False)
+    credits_balance: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    overage_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    monthly_spend_cap_cents: Mapped[int] = mapped_column(Integer, default=5000, nullable=False)
+    overage_price_cents: Mapped[int] = mapped_column(Integer, default=250, nullable=False)
+    payment_status: Mapped[str] = mapped_column(String(32), default="not_required", nullable=False)
+    cancel_at_period_end: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    current_period_start: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    current_period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    stripe_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    stripe_subscription_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    catalog_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class BillingUsagePeriod(Base):
+    """Metered counters for one billing period. Reservations update this row atomically."""
+
+    __tablename__ = "billing_usage_periods"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    subscription_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("billing_subscriptions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    period_start: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    period_end: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    included_limit: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    included_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    credits_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    overage_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    overage_spend_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "period_start", name="uq_billing_usage_period"),
+    )
+
+
+class BillingUsageReservation(Base):
+    """Atomic quota reservation record supporting idempotency and release."""
+
+    __tablename__ = "billing_usage_reservations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    subscription_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("billing_subscriptions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    usage_period_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("billing_usage_periods.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    reference_type: Mapped[str] = mapped_column(String(64), default="workflow", nullable=False)
+    reference_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(String(160), unique=True, nullable=True, index=True)
+    units: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    included_units: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    credit_units: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    overage_units: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    overage_amount_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="reserved", nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    finalized_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class BillingUsageEvent(Base):
+    """Append-only metering ledger for quota consumption, credits, payments, and credits grants."""
+
+    __tablename__ = "billing_usage_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    subscription_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("billing_subscriptions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    units: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    amount_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reference_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reference_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class BillingPayment(Base):
+    """Payment attempt/receipt for subscriptions and workflow credit purchases."""
+
+    __tablename__ = "billing_payments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    subscription_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("billing_subscriptions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    provider: Mapped[str] = mapped_column(String(24), default="stripe", nullable=False)
+    provider_ref: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(160), nullable=True, unique=True, index=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), default="subscription", nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False, index=True)
+    amount_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    description: Mapped[str] = mapped_column(String(255), nullable=False)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+
+class BillingInvoice(Base):
+    """Invoice/receipt record for paid subscription periods and credit purchases."""
+
+    __tablename__ = "billing_invoices"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    subscription_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("billing_subscriptions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    number: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="paid", nullable=False, index=True)
+    amount_cents: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), default="USD", nullable=False)
+    description: Mapped[str] = mapped_column(String(255), nullable=False)
+    line_items_json: Mapped[list[Any]] = mapped_column(JSON, default=list, nullable=False)
+    provider_invoice_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    period_start: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    period_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class BillingWebhookEvent(Base):
+    """Idempotency ledger for verified payment gateway webhooks."""
+
+    __tablename__ = "billing_webhook_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    provider: Mapped[str] = mapped_column(String(24), default="stripe", nullable=False)
+    event_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    event_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="processed", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("provider", "event_id", name="uq_billing_webhook_event"),
+    )
+
+
+class BillingEntitlementSync(Base):
+    """Tracks when Web, Desktop, and Android clients last synchronized workspace entitlements."""
+
+    __tablename__ = "billing_entitlement_syncs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    platform: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    device_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    entitlement_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_synced_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "platform", "device_id", name="uq_billing_entitlement_sync"),
+    )
+
+
 class MemoryOperationAudit(Base):
     """Audit trail for Geniffy memory settings, inspection, sync retries, export, and deletion."""
 
@@ -855,3 +1080,35 @@ class MemoryOperationAudit(Base):
     correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False, index=True)
 
+
+
+class ChatSchedule(Base):
+    """A repeating chat task: ORION re-runs the saved prompt on a timer and posts the reply."""
+
+    __tablename__ = "chat_schedules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
+    session_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    workspace_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    repeat: Mapped[str] = mapped_column(String(20), nullable=False, default="daily")
+    time_of_day: Mapped[str] = mapped_column(String(5), nullable=False, default="09:00")
+    timezone: Mapped[str] = mapped_column(String(64), nullable=False, default="UTC")
+    automation_scope_json: Mapped[list[Any]] = mapped_column(
+        JSON, default=lambda: ["all"], nullable=False
+    )
+    min_severity: Mapped[str] = mapped_column(String(16), nullable=False, default="low")
+    ends_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    max_runs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    runs_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="active", index=True)
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )

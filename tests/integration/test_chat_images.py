@@ -106,7 +106,7 @@ async def test_first_message_of_a_new_session_can_carry_images(
         json={"model": "gemini:gemini-3.1-flash-lite", "initial_attachments": [_image("first.png")]},
     )
     assert created.status_code == 201, created.text
-    assert created.json()["title"] == "Image"
+    assert created.json()["title"] == "Shared an image"
     assert runtime.calls[0]["images"][0]["name"] == "first.png"
     messages = (await auth_client.get(f"/api/v1/sessions/{created.json()['id']}/messages")).json()
     assert messages[0]["attachments"][0]["name"] == "first.png"

@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from geniffy._errors import APIConnectionError
-from geniffy._types import Answer, Memory, MemoryDetail, MemoryPage, Source, SourceRef
+from geniffy._types import Answer, Memory, MemoryDetail, MemoryPage, Source, SourcePage, SourceRef
 from httpx import ASGITransport, AsyncClient
 from orion_api.config import Settings
 from orion_api.db.models import (
@@ -66,6 +66,7 @@ class FakeSpaceStore:
 
     def __init__(self) -> None:
         self.fail_reads = False
+        self.fail_source_reads = False
         self.fail_writes = False
         self.fail_deletes = False
         self.add_calls: list[tuple[str, str | None]] = []
@@ -174,6 +175,40 @@ class _FakeSourcesResource:
 
     async def wait(self, source_id: str, **_kw: Any) -> Source:
         return Source(id=source_id, kind="note", title="Indexed", status="learned")
+
+    async def list(
+        self,
+        *,
+        limit: int = 100,
+        cursor: int = 0,
+        labels: dict[str, str | list[str]] | None = None,
+    ) -> SourcePage:
+        if self._store.fail_reads or self._store.fail_source_reads:
+            raise APIConnectionError("Simulated Geniffy source list outage")
+        unique: dict[str, Source] = {}
+        for mem in self._store._spaces.get(self._space_id, []):
+            src = mem.source
+            if src is None or not src.id or src.id in unique:
+                continue
+            unique[src.id] = Source(
+                id=str(src.id),
+                kind=str(src.kind or "note"),
+                title=str(src.title or ""),
+                status="learned",
+                labels=dict(src.labels or {}),
+            )
+        items = list(unique.values())
+        if labels:
+            def _matches(src: Source) -> bool:
+                for key, expected in labels.items():
+                    values = expected if isinstance(expected, list) else [expected]
+                    if str(src.labels.get(key, "")) not in {str(v) for v in values}:
+                        return False
+                return True
+
+            items = [src for src in items if _matches(src)]
+        sliced = items[cursor : cursor + limit]
+        return SourcePage(sources=sliced, total=len(items), next=None)
 
 
 class _FakeSkillsResource:
@@ -2141,6 +2176,101 @@ async def test_project_identity_status_exchange_marker_session_save_and_canonica
     )
     assert denied_session.status_code == 403
 
+
+@pytest.mark.asyncio
+async def test_interoperability_uses_shared_space_provenance_and_fails_open(
+    memory_env: dict[str, Any],
+) -> None:
+    client_a: AsyncClient = memory_env["client_a"]
+    db: AsyncSession = memory_env["db"]
+    repo_a: Repository = memory_env["repo_a"]
+    repo_a2: Repository = memory_env["repo_a2"]
+    ws_a: str = memory_env["ws_a"]
+    store: FakeSpaceStore = memory_env["store"]
+    svc: MemoryService = memory_env["svc"]
+
+    space_a = svc.space_id_for(MemoryScope.REPOSITORY, repo_a.id)
+    space_a2 = svc.space_id_for(MemoryScope.REPOSITORY, repo_a2.id)
+
+    status_before = (
+        await client_a.get(f"/api/v1/memory/status?repo_id={repo_a.id}&workspace_id={ws_a}")
+    ).json()
+    interop_before = {row["agent"]: row for row in status_before["interoperability"]}
+    assert interop_before["opencode"]["status"] == "user_action_required"
+    assert interop_before["antigravity"]["status"] == "user_action_required"
+    assert interop_before["chatgpt"]["status"] == "blocked_by_external_configuration"
+
+    # Direct MCP-style writes into each shared project space (no ORION MemorySyncEvent rows).
+    await svc.client.add_memory(
+        space_id=space_a,
+        text="OpenCode exchange marker written directly into the shared space.",
+        title="[Exchange Marker] OPENCODE-SPACE-1",
+        labels={"agent_source": "opencode", "memory_type": "exchange.marker"},
+    )
+    await svc.client.add_memory(
+        space_id=space_a,
+        text="Codex exchange marker written directly into the shared space.",
+        title="[Exchange Marker] CODEX-SPACE-1",
+        labels={"agent_source": "codex", "memory_type": "exchange.marker"},
+    )
+    await svc.client.add_memory(
+        space_id=space_a2,
+        text="Antigravity source written into repo beta's shared space.",
+        title="[Exchange Marker] ANTIGRAVITY-SPACE-1",
+        labels={"agent_source": "antigravity", "memory_type": "exchange.marker"},
+    )
+    await svc.client.add_memory(
+        space_id=space_a2,
+        text="ChatGPT source written into repo beta's shared space.",
+        title="[Exchange Marker] CHATGPT-SPACE-1",
+        labels={"agent_source": "chatgpt", "memory_type": "exchange.marker"},
+    )
+
+    events = (await db.execute(select(MemorySyncEvent))).scalars().all()
+    assert events == []
+
+    status_a = (
+        await client_a.get(f"/api/v1/memory/status?repo_id={repo_a.id}&workspace_id={ws_a}")
+    ).json()
+    interop_a = {row["agent"]: row for row in status_a["interoperability"]}
+    assert interop_a["opencode"]["verified"] is True
+    assert interop_a["opencode"]["status"] == "connected"
+    assert "agent_source=opencode" in interop_a["opencode"]["detail"]
+    assert interop_a["codex"]["verified"] is True
+    assert interop_a["codex"]["status"] == "connected"
+    assert interop_a["antigravity"]["verified"] is False
+    assert interop_a["antigravity"]["status"] == "user_action_required"
+    assert interop_a["kiro"]["verified"] is False
+    assert interop_a["kiro"]["status"] == "user_action_required"
+    assert interop_a["chatgpt"]["verified"] is False
+    assert interop_a["chatgpt"]["status"] == "blocked_by_external_configuration"
+
+    # Another repository's shared space cannot leak provenance into this repository.
+    status_a2 = (
+        await client_a.get(f"/api/v1/memory/status?repo_id={repo_a2.id}&workspace_id={ws_a}")
+    ).json()
+    interop_a2 = {row["agent"]: row for row in status_a2["interoperability"]}
+    assert interop_a2["opencode"]["verified"] is False
+    assert interop_a2["codex"]["verified"] is False
+    assert interop_a2["antigravity"]["verified"] is True
+    assert interop_a2["antigravity"]["status"] == "connected"
+    assert interop_a2["chatgpt"]["verified"] is True
+    assert interop_a2["chatgpt"]["status"] == "connected"
+
+    # A failed shared-space lookup fails open without HTTP errors or fabricated connections.
+    store.fail_source_reads = True
+    try:
+        degraded_res = await client_a.get(
+            f"/api/v1/memory/status?repo_id={repo_a2.id}&workspace_id={ws_a}"
+        )
+    finally:
+        store.fail_source_reads = False
+    assert degraded_res.status_code == 200, degraded_res.text
+    degraded = {row["agent"]: row for row in degraded_res.json()["interoperability"]}
+    assert degraded["antigravity"]["verified"] is False
+    assert degraded["antigravity"]["status"] == "user_action_required"
+    assert degraded["chatgpt"]["verified"] is False
+    assert degraded["chatgpt"]["status"] == "blocked_by_external_configuration"
 
 
 @pytest.mark.asyncio

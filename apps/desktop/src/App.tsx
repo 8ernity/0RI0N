@@ -14,6 +14,7 @@ import { BackendConnectionModal } from "./components/BackendConnectionModal";
 import { AuthProvider, useAuth } from "@web/components/auth/AuthProvider";
 import { AuthGate } from "@web/components/auth/AuthGate";
 import { ThemeProvider } from "@web/components/theme/ThemeProvider";
+import { DraggableMascot } from "@web/components/mascot/DraggableMascot";
 import OrionHomePage from "@web/app/page";
 import RepositoriesPage from "@web/app/repositories/page";
 import SecurityPage from "@web/app/security/page";
@@ -22,6 +23,7 @@ import PullRequestsPage from "@web/app/pull-requests/page";
 import IntegrationsPage from "@web/app/integrations/page";
 import MissionControlPage from "@web/app/mission-control/page";
 import SettingsRoutePage from "@web/app/settings/page";
+import BillingRoutePage from "@web/app/billing/page";
 
 async function probeBackend(url: string): Promise<boolean> {
   const probe = await fetch(`${url.replace(/\/+$/, "")}/health/live`, {
@@ -34,6 +36,8 @@ function renderRouteContent(route: DesktopRoute) {
   switch (route.name) {
     case "settings":
       return <SettingsRoutePage />;
+    case "billing":
+      return <BillingRoutePage />;
     case "repositories":
       return <RepositoriesPage />;
     case "security":
@@ -485,6 +489,8 @@ function DesktopShellContent() {
         onClose={() => setIsModalOpen(false)}
         onSave={handleSaveBackend}
       />
+
+      <DraggableMascot />
     </div>
   );
 }

@@ -19,4 +19,11 @@ describe("Desktop Router Adapter", () => {
     expect(route.name).toBe("security");
     expect(route.sessionId).toBeUndefined();
   });
+
+  it("handles billing route with checkout query params", () => {
+    const route = parseDesktopRoute("/billing?checkout=success&kind=credits");
+    expect(route.name).toBe("billing");
+    expect(route.queryParams.checkout).toBe("success");
+    expect(route.queryParams.kind).toBe("credits");
+  });
 });

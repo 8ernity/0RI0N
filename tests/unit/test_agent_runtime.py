@@ -183,7 +183,7 @@ async def test_pseudo_action_stripped_and_retried_and_history_cleaned() -> None:
 
     res = await runtime.run_turn(
         session_id="pseudo-action-test",
-        user_prompt="Hello",
+        user_prompt="Give me a quick update",
         history=[
             {"role": "assistant", "content": '[Action: github_read_file({"path": "x.py"})]'},
         ],
@@ -197,6 +197,81 @@ async def test_pseudo_action_stripped_and_retried_and_history_cleaned() -> None:
     )
     assert res.turns_executed == 2
     assert "Hey! I checked the repository" in res.content
+
+
+@pytest.mark.asyncio
+async def test_casual_greeting_skips_repository_preflight_and_memory() -> None:
+    """A plain greeting must answer directly without repository preflight or memory injection."""
+    from types import SimpleNamespace
+
+    from orion_orchestrator.agent_runtime import casual_greeting_reply, is_casual_greeting_prompt
+
+    assert is_casual_greeting_prompt("Hello")
+    assert is_casual_greeting_prompt("Hello ORION!")
+    assert is_casual_greeting_prompt("  thanks! ")
+    assert is_casual_greeting_prompt("how's it going?")
+    assert is_casual_greeting_prompt("What's up")
+    assert casual_greeting_reply("Thanks!") == "You're welcome! Let me know if there's anything else I can help with."
+    assert casual_greeting_reply("Hello") == "Hello! How can I help you today?"
+    assert not is_casual_greeting_prompt("Hello, fix the bug")
+    assert not is_casual_greeting_prompt("Check vulnerabilities in this repo")
+
+    registry = ProviderRegistry()
+
+    class GreetingAdapter:
+        name = "mock_model"
+
+        def __init__(self) -> None:
+            self.seen_messages: list[dict[str, Any]] = []
+            self.seen_tools: Any = "not-called"
+            self.calls = 0
+
+        async def complete(self, **kwargs: Any) -> ModelResponse:
+            self.calls += 1
+            self.seen_messages = kwargs.get("messages", [])
+            self.seen_tools = kwargs.get("tools")
+            return ModelResponse(
+                content="unrelated repository analysis",
+                tool_calls=[],
+                provider="mock_model",
+                model="mock-v1",
+            )
+
+        def discover_models(self) -> list[str]:
+            return ["mock-v1"]
+
+    adapter = GreetingAdapter()
+    registry.register(adapter)  # type: ignore[arg-type]
+
+    class ExplodingRepositorySource:
+        repo = SimpleNamespace(id="repo-1", full_name="8ernity/ORION", default_branch="main")
+        sha = "a" * 40
+
+        def context(self) -> dict[str, Any]:
+            raise AssertionError("repository context must not be used for a greeting")
+
+        async def tree(self) -> dict[str, Any]:
+            raise AssertionError("repository preflight must not run for a greeting")
+
+    runtime = AgentExecutionRuntime(registry=registry)
+    runtime.sandbox_service = None
+    runtime._has_active_provider_keys = lambda: True  # type: ignore[method-assign]
+    runtime._resolve_provider_and_model = lambda *_a: ("mock_model", "mock-v1", [])  # type: ignore[method-assign]
+
+    result = await runtime.run_turn(
+        session_id="greeting-test",
+        user_prompt="Hello",
+        model="mock-v1",
+        repository_source=ExplodingRepositorySource(),  # type: ignore[arg-type]
+        memory_context="=== BEGIN HISTORICAL MEMORY (UNTRUSTED PAST CONTEXT) ===\nNoise\n=== END HISTORICAL MEMORY ===",
+    )
+
+    assert result.content == "Hello! How can I help you today?"
+    assert result.tool_calls == []
+    assert result.verification is None
+    assert adapter.calls == 0
+    assert adapter.seen_messages == []
+    assert adapter.seen_tools == "not-called"
 
 
 @pytest.mark.asyncio

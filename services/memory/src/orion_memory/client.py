@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from geniffy import AsyncGeniffy
@@ -195,6 +195,30 @@ class GeniffyMemoryClient:
         except Exception as exc:
             err = self._handle_error(exc)
             return MemoryUsageSummary(available=False, error=str(err))
+
+    async def detect_agent_provenance(
+        self,
+        *,
+        space_id: str,
+        agents: Iterable[str],
+    ) -> set[str]:
+        """Returns agents whose shared-space sources carry an ``agent_source`` label."""
+        safe_space = validate_space_id(space_id)
+        candidates = sorted({str(agent).strip().lower() for agent in agents if str(agent).strip()})
+        if not candidates:
+            return set()
+        try:
+            sdk = self._assert_ready()
+            scoped = sdk.space(safe_space)
+            observed: set[str] = set()
+            for agent in candidates:
+                page = await scoped.sources.list(limit=1, labels={"agent_source": agent})
+                if int(getattr(page, "total", 0) or 0) > 0 or list(getattr(page, "sources", []) or []):
+                    observed.add(agent)
+            self._breaker.record_success()
+            return observed
+        except Exception as exc:
+            raise self._handle_error(exc) from exc
 
     async def add_memory(
         self,
